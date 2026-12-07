@@ -801,6 +801,8 @@ canvas.chart.tall{height:320px}
   <button class="primary" id="btnImport">Importa</button>
   <button id="btnSessions">Sessioni</button>
   <button id="btnSettings">Impostazioni</button>
+  <button id="btnFolder" hidden title="Controlla la cartella delle sessioni sul PC">📁 Cartella</button>
+  <button id="btnInstall" hidden title="Installa PST Pista sul PC: icona sul desktop, finestra sua, funziona anche offline">⬇ Installa sul PC</button>
   <input type="file" id="fileInput" multiple accept=".xlsx,.xls,.csv,.json,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/json" hidden>
 </header>
 <nav id="tabs">
@@ -1844,8 +1846,8 @@ async function readSheet(file) {
 }
 // più file insieme (es. tutta la cartella Download): i file già importati si riconoscono e non si ripetono,
 // quelli nuovi chiedono il setup uno alla volta; alla fine tutte le sessioni scelte vanno a confronto
-$('#fileInput').onchange = async (e) => {
-  const files = Array.from(e.target.files || []);
+$('#fileInput').onchange = (e) => importFileList(Array.from(e.target.files || []));
+async function importFileList(files) {
   if (!files.length) return;
   const ids = [], queue = [], errs = [];
   let dup = 0;
@@ -1894,7 +1896,7 @@ $('#fileInput').onchange = async (e) => {
     });
   };
   if (queue.length) next(0); else finish();
-};
+}
 // file .json di PST Pista (Esporta per PST o backup): aggiunge le sessioni nuove senza toccare quelle che ci sono
 async function importPstJson(file) {
   const j = JSON.parse(await file.text());
@@ -2090,6 +2092,7 @@ function settingsModal() {
       <div><label>Velocità minima moto (km/h)</label><input inputmode="decimal" name="velMinKmh" value="${st.velMinKmh}"></div>
       <div><label>Fondocorsa: ultimo % di corsa</label><input inputmode="decimal" name="fondoPct" value="${st.fondoPct}"></div>
     </div>
+    ${PC.ok ? PC.settingsHtml() : ''}
     <h3 style="margin:16px 0 6px">Backup</h3>
     <p class="note muted" style="margin-top:0">I dati restano solo su questo iPad. Fai un backup ogni tanto (salvalo in File o mandalo al PC).</p>
     <div class="actions" style="justify-content:flex-start"><button id="bkExport">Esporta backup</button><button id="bkImport">Importa backup</button>
@@ -2104,6 +2107,7 @@ function settingsModal() {
     invalidate();
     closeModal(); render();
   };
+  if (PC.ok) PC.settingsBind();
   $('#bkExport').onclick = exportBackup;
   $('#bkImport').onclick = () => $('#bkFile').click();
   $('#bkFile').onchange = (e) => importBackup(e.target.files[0]);
@@ -2171,6 +2175,7 @@ async function exportForPST(ids, withSeg) {
     const s0 = sess[0], clean = (x) => String(x || '').replace(/[^\w\-]+/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
     const name = `PST_Pista_${clean(s0.data)}_${clean((s0.ora || '').replace(':', ''))}_${clean(s0.pista) || 'sessione'}${sess.length > 1 ? `_e_altre_${sess.length - 1}` : ''}.json`;
     spin(false);
+    if (await PC.saveToPst(blob, name)) return;
     await shareFile(blob, name);
   } catch (e) { spin(false); console.error(e); alert('Esportazione non riuscita: ' + e.message); }
 }
@@ -3016,6 +3021,127 @@ function afterConfronto() {
   $('#cmpTable').innerHTML = cmpTable(sel, ['tempi', 'setup', 'sosp']);
 }
 
+
+/* -------------------------------------------------------------- versione PC (desktop)
+   Su PC con Edge o Chrome l'app può leggere una cartella: si sceglie una volta la cartella dove arrivano i file
+   Motoklik (.xlsx/.csv) e i .json di PST Pista, e «📁 Cartella» importa da sola i file nuovi; con la cartella del
+   PST scelta, «Esporta per PST» scrive il file direttamente lì. I file già visti si ricordano (nome, misura,
+   data) e non si rileggono. Sull'iPad tutto questo non c'è: Safari non dà accesso alle cartelle. */
+const PC = {
+  ok: typeof window.showDirectoryPicker === 'function',
+  async handle(k) { try { const r = await DB.get('kv', k); return r ? r.v : null; } catch (e) { return null; } },
+  async setHandle(k, h) { await DB.put('kv', { k, v: h }); },
+  async perm(h, mode, ask) {
+    if (!h) return false;
+    const o = { mode };
+    try {
+      if ((await h.queryPermission(o)) === 'granted') return true;
+      return ask ? (await h.requestPermission(o)) === 'granted' : false;
+    } catch (e) { return false; }
+  },
+  async pick(k, mode) {
+    try {
+      const h = await window.showDirectoryPicker({ id: k, mode });
+      await this.setHandle(k, h);
+      return h;
+    } catch (e) { return null; }
+  },
+  async files(dir, depth = 2, out = []) {
+    for await (const [name, h] of dir.entries()) {
+      if (h.kind === 'file' && /\.(xlsx|xls|csv|json)$/i.test(name) && !name.startsWith('~$')) out.push(h);
+      else if (h.kind === 'directory' && depth > 0 && !name.startsWith('.')) await this.files(h, depth - 1, out);
+    }
+    return out;
+  },
+  async scan(ask = true) {
+    let dir = await this.handle('dirSessioni');
+    if (!dir) { if (!ask) return; dir = await this.pick('dirSessioni', 'read'); if (!dir) return; }
+    if (!(await this.perm(dir, 'read', ask))) { this.label(); return; }
+    spin(true, 'Controllo la cartella…');
+    try {
+      const seen = (await this.handle('folderSeen')) || {};
+      const fresh = [];
+      // fogli Motoklik: nuovi se nessuna sessione viene da quel file (così uno saltato o annullato riappare);
+      // .json di PST Pista: si ricordano (dentro hanno più sessioni, i doppioni li scarta comunque l'import)
+      const have = new Set(S.sessions.map((x) => x.fileName));
+      for (const fh of await this.files(dir)) {
+        const f = await fh.getFile();
+        if (/\.json$/i.test(f.name)) {
+          const key = `${f.name}|${f.size}|${f.lastModified}`;
+          if (!seen[key]) { fresh.push(f); seen[key] = Date.now(); }
+        } else if (!have.has(f.name)) fresh.push(f);
+      }
+      spin(false);
+      if (!fresh.length) { if (ask) toast(`Cartella «${dir.name}»: nessun file nuovo`); return; }
+      await this.setHandle('folderSeen', seen);
+      toast(`Cartella «${dir.name}»: ${fresh.length} ${fresh.length === 1 ? 'file nuovo' : 'file nuovi'}`);
+      await importFileList(fresh.sort((a, b) => a.lastModified - b.lastModified));
+    } catch (e) { spin(false); console.error(e); alert('Non riesco a leggere la cartella: ' + e.message); }
+    finally { this.label(); }
+  },
+  async saveToPst(blob, name) {
+    const dir = await this.handle('dirPst');
+    if (!this.ok || !dir || !(await this.perm(dir, 'readwrite', true))) return false;
+    try {
+      const fh = await dir.getFileHandle(name, { create: true });
+      const w = await fh.createWritable(); await w.write(blob); await w.close();
+      toast(`Salvato nella cartella del PST «${dir.name}»: ${name}`, 4500);
+      return true;
+    } catch (e) { console.error(e); return false; }
+  },
+  async label() {
+    const b = $('#btnFolder'); if (!b) return;
+    const dir = await this.handle('dirSessioni');
+    b.hidden = !this.ok;
+    b.textContent = dir ? `📁 ${dir.name}` : '📁 Cartella';
+    b.title = dir ? `Importa i file nuovi della cartella «${dir.name}» (Motoklik .xlsx/.csv e PST Pista .json)` : 'Scegli la cartella dove arrivano le sessioni Motoklik';
+  },
+  settingsHtml() {
+    return `<h3 style="margin:16px 0 6px">PC</h3>
+      <p class="note muted" style="margin-top:0">Sul PC l'app legge da sola la cartella delle sessioni e scrive l'export direttamente nella cartella del PST.</p>
+      <div class="list-item"><div class="grow"><div class="t">Cartella delle sessioni</div><div class="s" id="pcDirS">—</div></div>
+        <button id="pcPickS">Scegli…</button><button id="pcScanAll" title="Rilegge anche i file .json già visti">Rileggi tutto</button></div>
+      <div class="list-item"><div class="grow"><div class="t">Cartella del PST (per «Esporta per PST»)</div><div class="s" id="pcDirP">—</div></div>
+        <button id="pcPickP">Scegli…</button><button id="pcClrP">Togli</button></div>
+      <label class="list-item" style="color:var(--fg)"><input type="checkbox" id="pcAuto" ${S.settings.pcAuto !== false ? 'checked' : ''}>
+        <div class="grow"><div class="t">All'apertura controlla la cartella delle sessioni</div><div class="s">Importa i file nuovi senza premere niente (se Windows ha già dato il permesso).</div></div></label>`;
+  },
+  async settingsBind() {
+    const show = async () => {
+      const a = await this.handle('dirSessioni'), b = await this.handle('dirPst');
+      $('#pcDirS').textContent = a ? a.name : 'non scelta';
+      $('#pcDirP').textContent = b ? b.name : 'non scelta: il file si scarica in Download';
+    };
+    await show();
+    $('#pcPickS').onclick = async () => { if (await this.pick('dirSessioni', 'read')) { await show(); this.label(); closeModal(); this.scan(true); } };
+    $('#pcPickP').onclick = async () => { if (await this.pick('dirPst', 'readwrite')) show(); };
+    $('#pcClrP').onclick = async () => { await DB.del('kv', 'dirPst'); show(); };
+    $('#pcScanAll').onclick = async () => { await DB.del('kv', 'folderSeen'); closeModal(); this.scan(true); };
+    $('#pcAuto').onchange = async (e) => { S.settings.pcAuto = e.target.checked; await DB.put('kv', { k: 'settings', v: S.settings }); };
+  },
+  init() {
+    if (this.ok) {
+      $('#btnFolder').onclick = () => this.scan(true);
+      this.label();
+      if (S.settings.pcAuto !== false) setTimeout(() => this.scan(false), 600);
+    }
+    // installazione come app del PC
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault(); this._inst = e; $('#btnInstall').hidden = false;
+    });
+    window.addEventListener('appinstalled', () => { $('#btnInstall').hidden = true; toast('PST Pista installata: la trovi sul desktop e nel menu Start'); });
+    $('#btnInstall').onclick = async () => { if (!this._inst) return; this._inst.prompt(); await this._inst.userChoice; this._inst = null; $('#btnInstall').hidden = true; };
+    // file aperti con doppio clic da Esplora risorse (app installata)
+    if ('launchQueue' in window) {
+      window.launchQueue.setConsumer(async (p) => {
+        if (!p.files || !p.files.length) return;
+        const files = await Promise.all(p.files.map((h) => h.getFile()));
+        importFileList(files);
+      });
+    }
+  },
+};
+
 /* ---------------------------------------------------------------- avvio */
 const L_ = window.L;
 window.addEventListener('resize', () => { clearTimeout(window._rz); window._rz = setTimeout(() => { if (S.tab !== 'mappa') render(); }, 250); });
@@ -3031,6 +3157,7 @@ window.addEventListener('resize', () => { clearTimeout(window._rz); window._rz =
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   } catch (e) { alert('Errore di avvio: ' + e.message); }
   render();
+  PC.init();
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
 </script>
