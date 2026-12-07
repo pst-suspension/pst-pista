@@ -1976,7 +1976,8 @@ function sessionsModal() {
       <button data-open="${s.id}" class="${S.cur && S.cur.id === s.id ? 'primary' : ''}">Apri</button>
       <button data-del="${s.id}" class="danger">Elimina</button></div>`).join('');
   modal(`<h2>Sessioni</h2>${items || '<p class="muted">Nessuna sessione. Premi Importa.</p>'}
-    <div class="actions"><button onclick="closeModal()">Chiudi</button></div>`);
+    <div class="actions">${S.sessions.length ? '<button id="pstExport">Esporta per PST…</button>' : ''}<button onclick="closeModal()">Chiudi</button></div>`);
+  if ($('#pstExport')) $('#pstExport').onclick = pstExportModal;
   $$('[data-open]').forEach((b) => b.onclick = async () => { await openSession(+b.dataset.open); closeModal(); render(); });
   $$('[data-del]').forEach((b) => b.onclick = async () => {
     const s = S.sessions.find((x) => x.id === +b.dataset.del);
@@ -2036,10 +2037,59 @@ async function exportBackup() {
   }
   const blob = new Blob([JSON.stringify({ app: 'PST Pista', ver: 1, data: new Date().toISOString(), settings: S.settings, bikes: S.bikes, sessions: S.sessions, arrays: data })], { type: 'application/json' });
   spin(false);
-  const name = `PST_Pista_backup_${new Date().toISOString().slice(0, 10)}.json`;
+  await shareFile(blob, `PST_Pista_backup_${new Date().toISOString().slice(0, 10)}.json`);
+}
+// sull'iPad apre il foglio di condivisione (Salva in File, AirDrop, OneDrive…); altrove scarica il file
+async function shareFile(blob, name) {
   const file = new File([blob], name, { type: 'application/json' });
   if (navigator.canShare && navigator.canShare({ files: [file] })) { try { await navigator.share({ files: [file], title: name }); return; } catch (e) { if (e.name === 'AbortError') return; } }
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+}
+
+/* ---------------------------------------------- esportazione per PST Banco Prova (PC) */
+function pstExportModal() {
+  const pre = new Set([S.cur && S.cur.id].concat(cmpOthers().map((s) => s.id)).filter(Boolean));
+  const list = S.sessions.map((s) => `<label class="list-item" style="color:var(--fg);margin:0">
+      <input type="checkbox" data-px="${s.id}" ${pre.has(s.id) ? 'checked' : ''}>
+      <div class="grow"><div class="t">${esc(sessTitle(s))}</div><div class="s">${esc((bikeOf(s) || {}).nome || '')} · migliore ${C.fmtTime(bestLap(s))} · ${esc(setupSummary(s.setup))}</div></div></label>`).join('');
+  const seg = S.mapSeg ? `<label class="list-item" style="color:var(--fg);margin:8px 0 0"><input type="checkbox" id="pxSeg" checked>
+      <div class="grow"><div class="t">Includi il tratto scelto sulla mappa (${f(S.mapSeg.len, 0)} m)</div><div class="s">Nel PST puoi analizzare solo quel tratto.</div></div></label>` : '';
+  modal(`<h2>Esporta per PST</h2>
+    <p class="muted" style="margin-top:-6px">Il file contiene le sessioni scelte con moto, setup e giri. Sul PC aprilo nel PST: <b>Pista (Motoklik) → Apri sessione</b>.</p>
+    ${list}${seg}
+    <div class="actions"><button onclick="closeModal()">Annulla</button><button class="primary" id="pxOk">Esporta</button></div>`);
+  $('#pxOk').onclick = async () => {
+    const ids = $$('[data-px]').filter((c) => c.checked).map((c) => +c.dataset.px);
+    if (!ids.length) { toast('Scegli almeno una sessione'); return; }
+    const withSeg = !!($('#pxSeg') && $('#pxSeg').checked);
+    closeModal();
+    await exportForPST(ids, withSeg);
+  };
+}
+async function exportForPST(ids, withSeg) {
+  spin(true, 'Preparo il file per il PST…');
+  try {
+    const sess = ids.map((id) => S.sessions.find((s) => s.id === id)).filter(Boolean);
+    const tr = withSeg && S.mapSeg ? { nome: `tratto di ${Math.round(S.mapSeg.len)} m` + (Number.isFinite(S.mapSeg.A.dlap) ? ` da ${Math.round(S.mapSeg.A.dlap)} m dal via` : ''),
+      A: S.mapSeg.A, B: S.mapSeg.B, len: S.mapSeg.len, passaggi: {} } : null;
+    const arrays = [];
+    for (const s of sess) {
+      const d = await DB.get('data', s.id);
+      arrays.push({ id: s.id, n: d.n, fs: d.fs, lapsHeader: d.lapsHeader, front: b64(d.front), rear: b64(d.rear), lap: b64(d.lap), lat: b64(d.lat), lon: b64(d.lon), spe: b64(d.spe) });
+      if (tr) {
+        const raw = await loadRaw(s.id);
+        tr.passaggi[s.id] = C.segmentPasses(raw, paramsFor(s), tr.A, tr.B, tr.len).map((p) => [p.i0, p.i1, p.lap]);
+      }
+    }
+    const bikeIds = new Set(sess.map((s) => s.bikeId));
+    const out = { app: 'PST Pista', ver: 1, tipo: 'sessioni', data: new Date().toISOString(), settings: S.settings,
+      bikes: S.bikes.filter((b) => bikeIds.has(b.id)), sessions: sess, arrays, tratto: tr };
+    const blob = new Blob([JSON.stringify(out)], { type: 'application/json' });
+    const s0 = sess[0], clean = (x) => String(x || '').replace(/[^\w\-]+/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+    const name = `PST_Pista_${clean(s0.data)}_${clean((s0.ora || '').replace(':', ''))}_${clean(s0.pista) || 'sessione'}${sess.length > 1 ? `_e_altre_${sess.length - 1}` : ''}.json`;
+    spin(false);
+    await shareFile(blob, name);
+  } catch (e) { spin(false); console.error(e); alert('Esportazione non riuscita: ' + e.message); }
 }
 async function importBackup(file) {
   if (!file) return;
