@@ -801,7 +801,7 @@ canvas.chart.tall{height:320px}
   <button class="primary" id="btnImport">Importa</button>
   <button id="btnSessions">Sessioni</button>
   <button id="btnSettings">Impostazioni</button>
-  <input type="file" id="fileInput" accept=".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
+  <input type="file" id="fileInput" multiple accept=".xlsx,.xls,.csv,.json,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/json" hidden>
 </header>
 <nav id="tabs">
   <button data-tab="riepilogo" class="on">Riepilogo</button>
@@ -1835,24 +1835,99 @@ function chart(canvas, opt) {
 
 /* ----------------------------------------------------------------- import */
 $('#btnImport').onclick = () => { $('#fileInput').value = ''; $('#fileInput').click(); };
+async function readSheet(file) {
+  const buf = await file.arrayBuffer();
+  const wb = XLSX.read(new Uint8Array(buf), { type: 'array', dense: true });
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null });
+  return C.parseRows(rows, file.name);
+}
+// più file insieme (es. tutta la cartella Download): i file già importati si riconoscono e non si ripetono,
+// quelli nuovi chiedono il setup uno alla volta; alla fine tutte le sessioni scelte vanno a confronto
 $('#fileInput').onchange = async (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
-  spin(true, 'Leggo il file…');
-  await new Promise((r) => setTimeout(r, 50));
-  try {
-    const buf = await file.arrayBuffer();
-    const wb = XLSX.read(new Uint8Array(buf), { type: 'array', dense: true });
-    const ws = wb.Sheets[wb.SheetNames[0]];
-    const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null });
-    const raw = C.parseRows(rows, file.name);
-    spin(false);
-    importForm(raw);
-  } catch (err) {
-    spin(false);
-    alert('Non riesco a leggere il file.\n' + err.message);
+  const files = Array.from(e.target.files || []);
+  if (!files.length) return;
+  const ids = [], queue = [], errs = [];
+  let dup = 0;
+  for (const [k, file] of files.entries()) {
+    spin(true, files.length > 1 ? `Leggo ${k + 1} di ${files.length}: ${file.name}` : 'Leggo il file…');
+    await new Promise((r) => setTimeout(r, 30));
+    try {
+      if (/\.json$/i.test(file.name) || file.type === 'application/json') {
+        const r = await importPstJson(file);
+        ids.push(...r.ids); dup += r.dup;
+        continue;
+      }
+      const raw = await readSheet(file);
+      const old = S.sessions.find((x) => x.fileName === raw.fileName && x.n === raw.n);
+      if (old) { ids.push(old.id); dup++; continue; }
+      queue.push(raw);
+    } catch (err) { errs.push(`${file.name}: ${err.message}`); }
   }
+  spin(false);
+  if (errs.length) alert('Non riesco a leggere:\n' + errs.join('\n'));
+  if (files.length === 1 && queue.length === 1) { importForm(queue[0]); return; }   // un file solo: come sempre
+  await refreshLists();
+  const finish = async () => {
+    const all = Array.from(new Set(ids));
+    if (!all.length) return;
+    const ord = all.map((id) => S.sessions.find((s) => s.id === id)).filter(Boolean)
+      .sort((a, b) => `${a.data} ${a.ora}`.localeCompare(`${b.data} ${b.ora}`));
+    await openSession(ord[0].id);
+    S.cmpIds = ord.map((s) => s.id); saveCmp();
+    S.tab = ord.length > 1 ? 'confronto' : 'riepilogo';
+    render();
+    const nuove = ids.length - dup;
+    toast(`${nuove === 0 ? 'Nessuna sessione nuova' : nuove === 1 ? '1 sessione nuova' : `${nuove} sessioni nuove`}${dup ? `, ${dup} già ${dup === 1 ? 'presente' : 'presenti'}` : ''}${ord.length > 1 ? ': tutte a confronto' : ''}`, 4000);
+  };
+  const next = (i) => {
+    if (i >= queue.length) { finish(); return; }
+    importForm(queue[i], null, {
+      idx: i, tot: queue.length,
+      saved: (id) => { ids.push(id); next(i + 1); },
+      skip: () => next(i + 1),
+      saveRest: async (fields) => {
+        spin(true, 'Salvo…');
+        for (let j = i; j < queue.length; j++) ids.push(await saveImported(queue[j], Object.assign({}, fields, { data: queue[j].meta.data || fields.data, ora: queue[j].meta.ora || '' })));
+        await refreshLists(); spin(false); closeModal(); finish();
+      },
+    });
+  };
+  if (queue.length) next(0); else finish();
 };
+// file .json di PST Pista (Esporta per PST o backup): aggiunge le sessioni nuove senza toccare quelle che ci sono
+async function importPstJson(file) {
+  const j = JSON.parse(await file.text());
+  if (j.app !== 'PST Pista' || !Array.isArray(j.sessions)) throw new Error('non è un file di PST Pista');
+  const bikeMap = {};
+  for (const b of j.bikes || []) {
+    let ex = S.bikes.find((x) => x.nome === b.nome);
+    if (!ex) { const nb = Object.assign({}, b); delete nb.id; nb.id = await DB.put('bikes', nb); S.bikes.push(nb); ex = nb; }
+    bikeMap[b.id] = ex.id;
+  }
+  const ids = [];
+  let dup = 0;
+  for (const s of j.sessions) {
+    const a = (j.arrays || []).find((x) => x.id === s.id);
+    if (!a) continue;
+    const old = S.sessions.find((x) => x.data === s.data && x.ora === s.ora && (x.pista || '') === (s.pista || '') && x.n === s.n);
+    if (old) { ids.push(old.id); dup++; continue; }
+    const ns = Object.assign({}, s); delete ns.id;
+    if (bikeMap[s.bikeId]) ns.bikeId = bikeMap[s.bikeId];
+    const id = await DB.put('sessions', ns);
+    await DB.put('data', { id, n: a.n, fs: a.fs, lapsHeader: a.lapsHeader, front: unb64(a.front, Float32Array), rear: unb64(a.rear, Float32Array), lap: unb64(a.lap, Int16Array), lat: unb64(a.lat, Float64Array), lon: unb64(a.lon, Float64Array), spe: unb64(a.spe, Float32Array) });
+    S.sessions.push(Object.assign(ns, { id }));
+    ids.push(id);
+  }
+  return { ids, dup };
+}
+async function saveImported(raw, fl) {
+  const sess = Object.assign({}, fl, {
+    fileName: raw.fileName, fs: raw.fs, n: raw.n, laps: raw.lapsHeader, motoklik: raw.meta, creata: new Date().toISOString() });
+  const id = await DB.put('sessions', sess);
+  await DB.put('data', { id, front: raw.front, rear: raw.rear, lap: raw.lap, lat: raw.lat, lon: raw.lon, spe: raw.spe, lapsHeader: raw.lapsHeader, fs: raw.fs, n: raw.n });
+  return id;
+}
 
 function setupFields(st, prefix) {
   return SETUP.map(([g, fs]) => `<h4>${esc(g)}</h4>` + fs.map(([k, lab, u]) =>
@@ -1869,14 +1944,15 @@ function bikeOptions(sel) {
     `<option value="new">+ Nuova moto…</option>`;
 }
 
-function importForm(raw, forceBike) {
-  if (!S.bikes.length) { bikeForm(null, (b) => importForm(raw, b.id), closeModal); toast('Prima crea la moto'); return; }
+function importForm(raw, forceBike, opt) {
+  if (!S.bikes.length) { bikeForm(null, (b) => importForm(raw, b.id, opt), closeModal); toast('Prima crea la moto'); return; }
   const lastBike = forceBike || (S.sessions.length ? S.sessions.slice().sort((a, b) => b.id - a.id)[0].bikeId : (S.bikes[0] || {}).id);
   const prevSame = S.sessions.filter((s) => s.bikeId === lastBike).sort((a, b) => b.id - a.id)[0];
   const st = prevSame ? Object.assign({}, prevSame.setup) : {};
   const piste = Array.from(new Set(S.sessions.map((s) => s.pista).filter(Boolean)));
   const laps = raw.lapsHeader.filter((l) => Number.isFinite(l.tempo));
-  modal(`<h2>Nuova sessione</h2>
+  const many = !!opt;   // import di più file: alla fine le sessioni vanno a confronto
+  modal(`<h2>Nuova sessione${many && opt.tot > 1 ? ` <span class="muted" style="font-weight:500">${opt.idx + 1} di ${opt.tot}</span>` : ''}</h2>
     <p class="muted" style="margin-top:-6px">${esc(raw.fileName)} · ${raw.n.toLocaleString('it')} campioni a ${raw.fs} Hz · ${laps.length} giri${laps.length ? ' · migliore ' + C.fmtTime(Math.min(...laps.map((l) => l.tempo))) : ''}${raw.meta.moto ? ' · Motoklik: ' + esc(raw.meta.moto) : ''}</p>
     <div class="form" id="impForm">
       <div><label>Data</label><input type="date" name="data" value="${esc(raw.meta.data)}"></div>
@@ -1889,30 +1965,37 @@ function importForm(raw, forceBike) {
       ${setupFields(st, 's_')}
       <div class="full"><label>Altre note di setup</label><input name="s_note_setup" value="${esc(st.note_setup || '')}"></div>
     </div>
-    <p class="note muted">${prevSame ? 'Setup copiato dall\'ultima sessione di questa moto: modifica solo quello che hai cambiato.' : ''}</p>
-    <div class="actions"><button onclick="closeModal()">Annulla</button><button class="primary" id="impSave">Salva e analizza</button></div>`);
-  $('[name=bike]').onchange = (e) => { if (e.target.value === 'new') bikeForm(null, (b) => importForm(raw, b.id), () => importForm(raw)); };
-  $('#impSave').onclick = async () => {
+    <p class="note muted">${prevSame ? 'Setup copiato dall\'ultima sessione di questa moto: modifica solo quello che hai cambiato.' : ''}${many ? ' «Salva tutti con questo setup» salva questo file e i successivi con moto, pista e setup di questa scheda (data e ora le prende da ogni file).' : ''}</p>
+    <div class="actions">${many ? `<button id="impSkip">Salta questo file</button>${opt.idx + 1 < opt.tot ? '<button id="impRest">Salva tutti con questo setup</button>' : ''}` : '<button onclick="closeModal()">Annulla</button>'}
+      <button class="primary" id="impSave">${many ? (opt.idx + 1 < opt.tot ? 'Salva e vai al prossimo' : 'Salva e confronta') : 'Salva e analizza'}</button></div>`);
+  $('[name=bike]').onchange = (e) => { if (e.target.value === 'new') bikeForm(null, (b) => importForm(raw, b.id, opt), () => importForm(raw, null, opt)); };
+  const fields = () => {
     const root = $('#impForm');
     const bikeId = +root.querySelector('[name=bike]').value;
-    if (!bikeId) { alert('Crea o scegli la moto.'); return; }
-    const sess = {
+    if (!bikeId) { alert('Crea o scegli la moto.'); return null; }
+    return {
       data: root.querySelector('[name=data]').value, ora: root.querySelector('[name=ora]').value,
       pista: root.querySelector('[name=pista]').value.trim(), bikeId,
       pilota: root.querySelector('[name=pilota]').value.trim(), condizioni: root.querySelector('[name=condizioni]').value.trim(),
       note: root.querySelector('[name=note]').value.trim(), setup: readSetup(root, 's_'),
-      fileName: raw.fileName, fs: raw.fs, n: raw.n, laps: raw.lapsHeader, motoklik: raw.meta, creata: new Date().toISOString(),
     };
+  };
+  if (many) {
+    $('#impSkip').onclick = () => { closeModal(); opt.skip(); };
+    if ($('#impRest')) $('#impRest').onclick = () => { const fl = fields(); if (fl) opt.saveRest(fl); };
+  }
+  $('#impSave').onclick = async () => {
+    const fl = fields();
+    if (!fl) return;
     spin(true, 'Salvo…');
-    const id = await DB.put('sessions', sess);
-    sess.id = id;
-    await DB.put('data', { id, front: raw.front, rear: raw.rear, lap: raw.lap, lat: raw.lat, lon: raw.lon, spe: raw.spe, lapsHeader: raw.lapsHeader, fs: raw.fs, n: raw.n });
+    const id = await saveImported(raw, fl);
     await refreshLists();
     closeModal();
+    if (many) { spin(false); opt.saved(id); return; }
     await openSession(id);
     spin(false);
     S.tab = 'riepilogo'; render();
-    if (sagIsDefault(sess)) toast('Imposta il race sag della moto per un bilanciamento corretto', 4000);
+    if (sagIsDefault(S.cur)) toast('Imposta il race sag della moto per un bilanciamento corretto', 4000);
   };
 }
 
