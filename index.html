@@ -1900,6 +1900,7 @@ async function importFileList(files) {
 // file .json di PST Pista (Esporta per PST o backup): aggiunge le sessioni nuove senza toccare quelle che ci sono
 async function importPstJson(file) {
   const j = JSON.parse(await file.text());
+  if (j.app === 'PST Banco Prova' && j.tipo === 'scheda_pista') return importPstScheda(j);
   if (j.app !== 'PST Pista' || !Array.isArray(j.sessions)) throw new Error('non è un file di PST Pista');
   const bikeMap = {};
   for (const b of j.bikes || []) {
@@ -1922,6 +1923,24 @@ async function importPstJson(file) {
     ids.push(id);
   }
   return { ids, dup };
+}
+// scheda mandata dal PST (Strumenti ▸ PST Pista: manda all'app): la moto di quel cliente con corse, leva e race
+// sag, la taratura montata e i click. Alla prossima sessione di questa moto il setup è già scritto.
+async function importPstScheda(j) {
+  const mo = j.moto || {}, cli = String(j.cliente || '').trim();
+  const nome = [mo.nome || 'moto', cli].filter(Boolean).join(' – ');
+  let b = S.bikes.find((x) => (x.cliente || '') === cli && (x.motoPst || x.nome) === (mo.nome || ''))
+    || S.bikes.find((x) => x.nome === nome);
+  const nb = Object.assign({ nome, corsaAnt: 310, corsaPost: 317, rapporto: 3, sagAnt: '', sagPost: '' }, b || {});
+  ['corsaAnt', 'corsaPost', 'rapporto', 'sagAnt', 'sagPost'].forEach((k) => { if (Number.isFinite(+mo[k]) && +mo[k] > 0) nb[k] = +mo[k]; });
+  Object.assign(nb, { cliente: cli, motoPst: mo.nome || '', pilota: j.pilota || nb.pilota || '', setupPst: j.setup || {},
+    taratura: j.taratura || null, notePst: j.note || '', pstData: j.data || new Date().toISOString() });
+  nb.id = await DB.put('bikes', nb);
+  await refreshLists();
+  invalidate();
+  const tar = (j.taratura && j.taratura.testo) ? ` · ${j.taratura.testo}` : '';
+  alert(`Scheda dal PST: ${nome}${tar}\n\nSetup: ${setupSummary(j.setup) || '—'}${j.note ? `\nNote: ${j.note}` : ''}\n\nAlla prossima sessione di questa moto il setup è già scritto e la sessione torna nel PST nella cartella di ${cli || 'questo cliente'}.`);
+  return { ids: [], dup: 0, scheda: true };
 }
 async function saveImported(raw, fl) {
   const sess = Object.assign({}, fl, {
@@ -1950,7 +1969,9 @@ function importForm(raw, forceBike, opt) {
   if (!S.bikes.length) { bikeForm(null, (b) => importForm(raw, b.id, opt), closeModal); toast('Prima crea la moto'); return; }
   const lastBike = forceBike || (S.sessions.length ? S.sessions.slice().sort((a, b) => b.id - a.id)[0].bikeId : (S.bikes[0] || {}).id);
   const prevSame = S.sessions.filter((s) => s.bikeId === lastBike).sort((a, b) => b.id - a.id)[0];
-  const st = prevSame ? Object.assign({}, prevSame.setup) : {};
+  const bk = S.bikes.find((b) => b.id === lastBike) || {};
+  const fromPst = !!(bk.setupPst && (!prevSame || String(bk.pstData || '') > String(prevSame.creata || '')));
+  const st = Object.assign({}, prevSame ? prevSame.setup : {}, fromPst ? bk.setupPst : {});
   const piste = Array.from(new Set(S.sessions.map((s) => s.pista).filter(Boolean)));
   const laps = raw.lapsHeader.filter((l) => Number.isFinite(l.tempo));
   const many = !!opt;   // import di più file: alla fine le sessioni vanno a confronto
@@ -1961,16 +1982,17 @@ function importForm(raw, forceBike, opt) {
       <div><label>Ora</label><input type="time" name="ora" value="${esc(raw.meta.ora)}"></div>
       <div><label>Pista</label><input name="pista" list="pisteList" value="${esc(raw.meta.pista)}"><datalist id="pisteList">${piste.map((p) => `<option value="${esc(p)}">`).join('')}</datalist></div>
       <div><label>Moto</label><select name="bike">${bikeOptions(lastBike)}</select></div>
-      <div><label>Pilota</label><input name="pilota" value="${esc(prevSame ? prevSame.pilota || '' : '')}"></div>
+      <div><label>Pilota</label><input name="pilota" value="${esc((prevSame && prevSame.pilota) || bk.pilota || '')}"></div>
+      <div><label>Cliente (PST)</label><input name="cliente" value="${esc(bk.cliente || (prevSame && prevSame.cliente) || '')}"></div>
       <div><label>Fondo / meteo</label><input name="condizioni"></div>
       <div class="full"><label>Note</label><input name="note" value="${esc(raw.meta.note)}"></div>
       ${setupFields(st, 's_')}
       <div class="full"><label>Altre note di setup</label><input name="s_note_setup" value="${esc(st.note_setup || '')}"></div>
     </div>
-    <p class="note muted">${prevSame ? 'Setup copiato dall\'ultima sessione di questa moto: modifica solo quello che hai cambiato.' : ''}${many ? ' «Salva tutti con questo setup» salva questo file e i successivi con moto, pista e setup di questa scheda (data e ora le prende da ogni file).' : ''}</p>
+    <p class="note muted">${fromPst ? `Setup dalla scheda del PST${bk.taratura && bk.taratura.testo ? ` (${esc(bk.taratura.testo)})` : ''}${bk.notePst ? ` · ${esc(bk.notePst)}` : ''}: modifica solo quello che hai cambiato.` : prevSame ? 'Setup copiato dall\'ultima sessione di questa moto: modifica solo quello che hai cambiato.' : ''}${many ? ' «Salva tutti con questo setup» salva questo file e i successivi con moto, pista e setup di questa scheda (data e ora le prende da ogni file).' : ''}</p>
     <div class="actions">${many ? `<button id="impSkip">Salta questo file</button>${opt.idx + 1 < opt.tot ? '<button id="impRest">Salva tutti con questo setup</button>' : ''}` : '<button onclick="closeModal()">Annulla</button>'}
       <button class="primary" id="impSave">${many ? (opt.idx + 1 < opt.tot ? 'Salva e vai al prossimo' : 'Salva e confronta') : 'Salva e analizza'}</button></div>`);
-  $('[name=bike]').onchange = (e) => { if (e.target.value === 'new') bikeForm(null, (b) => importForm(raw, b.id, opt), () => importForm(raw, null, opt)); };
+  $('[name=bike]').onchange = (e) => { if (e.target.value === 'new') bikeForm(null, (b) => importForm(raw, b.id, opt), () => importForm(raw, null, opt)); else importForm(raw, +e.target.value, opt); };
   const fields = () => {
     const root = $('#impForm');
     const bikeId = +root.querySelector('[name=bike]').value;
@@ -1980,6 +2002,8 @@ function importForm(raw, forceBike, opt) {
       pista: root.querySelector('[name=pista]').value.trim(), bikeId,
       pilota: root.querySelector('[name=pilota]').value.trim(), condizioni: root.querySelector('[name=condizioni]').value.trim(),
       note: root.querySelector('[name=note]').value.trim(), setup: readSetup(root, 's_'),
+      cliente: root.querySelector('[name=cliente]').value.trim(),
+      taratura: ((S.bikes.find((b) => b.id === bikeId) || {}).taratura) || null,
     };
   };
   if (many) {
@@ -2012,6 +2036,8 @@ function bikeForm(bike, done, onCancel) {
       <div><label>Rapporto leva ruota/stelo</label><input inputmode="decimal" name="rapporto" value="${esc(b.rapporto)}"></div>
       <div><label>Race sag forcella (mm)</label><input inputmode="decimal" name="sagAnt" value="${esc(b.sagAnt)}"></div>
       <div><label>Race sag posteriore, ruota (mm)</label><input inputmode="decimal" name="sagPost" value="${esc(b.sagPost)}"></div>
+      <div><label>Cliente (PST)</label><input name="cliente" value="${esc(b.cliente || '')}"></div>
+      <div><label>Pilota</label><input name="pilota" value="${esc(b.pilota || '')}"></div>
     </div>
     <p class="note muted">Il race sag della moto è il valore predefinito; nel setup di ogni sessione puoi indicarne uno diverso (es. dopo un cambio molla).</p>
     <div class="actions"><button id="bkCancel">Annulla</button><button class="primary" id="bkSave">Salva</button></div>`);
@@ -2021,7 +2047,8 @@ function bikeForm(bike, done, onCancel) {
     const v = (n) => r.querySelector(`[name=${n}]`).value.trim().replace(',', '.');
     if (!v('nome')) { alert('Inserisci il nome della moto.'); return; }
     const nb = Object.assign({}, bike || {}, { nome: v('nome'), corsaAnt: +v('corsaAnt') || 310, corsaPost: +v('corsaPost') || 317,
-      rapporto: +v('rapporto') || 3, sagAnt: v('sagAnt') ? +v('sagAnt') : '', sagPost: v('sagPost') ? +v('sagPost') : '' });
+      rapporto: +v('rapporto') || 3, sagAnt: v('sagAnt') ? +v('sagAnt') : '', sagPost: v('sagPost') ? +v('sagPost') : '',
+      cliente: r.querySelector('[name=cliente]').value.trim(), pilota: r.querySelector('[name=pilota]').value.trim() });
     const id = await DB.put('bikes', nb); nb.id = id;
     await refreshLists();
     invalidate();
@@ -2082,7 +2109,7 @@ function settingsModal() {
   modal(`<h2>Impostazioni</h2>
     <h3 style="margin:6px 0">Moto</h3>
     ${S.bikes.map((b) => `<div class="list-item"><div class="grow"><div class="t">${esc(b.nome)}</div>
-      <div class="s">corsa ${f(b.corsaAnt, 0)} / ${f(b.corsaPost, 0)} mm · leva ${f(b.rapporto, 2)}:1 · race sag ${b.sagAnt !== '' ? f(+b.sagAnt, 0) : '?'} / ${b.sagPost !== '' ? f(+b.sagPost, 0) : '?'} mm</div></div>
+      <div class="s">${b.cliente ? `cliente ${esc(b.cliente)} · ` : ''}corsa ${f(b.corsaAnt, 0)} / ${f(b.corsaPost, 0)} mm · leva ${f(b.rapporto, 2)}:1 · race sag ${b.sagAnt !== '' ? f(+b.sagAnt, 0) : '?'} / ${b.sagPost !== '' ? f(+b.sagPost, 0) : '?'} mm${b.taratura && b.taratura.testo ? ` · ${esc(b.taratura.testo)}` : ''}</div></div>
       <button data-bike="${b.id}">Modifica</button></div>`).join('') || '<p class="muted">Nessuna moto.</p>'}
     <div class="actions" style="justify-content:flex-start"><button id="newBike">+ Nuova moto</button></div>
     <h3 style="margin:16px 0 6px">Analisi</h3>
@@ -2142,7 +2169,7 @@ function pstExportModal() {
   const seg = S.mapSeg ? `<label class="list-item" style="color:var(--fg);margin:8px 0 0"><input type="checkbox" id="pxSeg" checked>
       <div class="grow"><div class="t">Includi il tratto scelto sulla mappa (${f(S.mapSeg.len, 0)} m)</div><div class="s">Nel PST puoi analizzare solo quel tratto.</div></div></label>` : '';
   modal(`<h2>Esporta per PST</h2>
-    <p class="muted" style="margin-top:-6px">Il file contiene le sessioni scelte con moto, setup e giri. Sul PC aprilo nel PST: <b>Pista (Motoklik) → Apri sessione</b>.</p>
+    <p class="muted" style="margin-top:-6px">Il file contiene le sessioni scelte con moto, cliente, setup e giri. Mettilo nella cartella <b>PST Pista\\Arrivi</b> del PST (sul PC lo fa da solo se è la cartella del PST): il PST lo mette nella cartella del cliente con <b>Arrivi dall'app</b>.</p>
     ${list}${seg}
     <div class="actions"><button onclick="closeModal()">Annulla</button><button class="primary" id="pxOk">Esporta</button></div>`);
   $('#pxOk').onclick = async () => {
@@ -2910,8 +2937,10 @@ function viewSetup() {
       <div><label>Pista</label><input name="pista" value="${esc(s.pista)}"></div>
       <div><label>Moto</label><select name="bike">${bikeOptions(s.bikeId)}</select></div>
       <div><label>Pilota</label><input name="pilota" value="${esc(s.pilota || '')}"></div>
+      <div><label>Cliente (PST)</label><input name="cliente" value="${esc(s.cliente || (bikeOf(s) || {}).cliente || '')}"></div>
       <div><label>Fondo / meteo</label><input name="condizioni" value="${esc(s.condizioni || '')}"></div>
       <div class="full"><label>Note</label><input name="note" value="${esc(s.note || '')}"></div>
+      ${s.taratura && s.taratura.testo ? `<div class="full"><label>Taratura montata (dal PST)</label><input value="${esc(s.taratura.testo)}" disabled></div>` : ''}
       ${setupFields(s.setup || {}, 's_')}
       <div class="full"><label>Altre note di setup</label><input name="s_note_setup" value="${esc((s.setup || {}).note_setup || '')}"></div>
     </div>
@@ -2924,7 +2953,7 @@ function afterSetup() {
   $('#setupSave').onclick = async () => {
     const r = $('#setupForm');
     const s = S.cur;
-    ['data', 'ora', 'pista', 'pilota', 'condizioni', 'note'].forEach((k) => s[k] = r.querySelector(`[name=${k}]`).value.trim());
+    ['data', 'ora', 'pista', 'pilota', 'cliente', 'condizioni', 'note'].forEach((k) => s[k] = r.querySelector(`[name=${k}]`).value.trim());
     const b = +r.querySelector('[name=bike]').value; if (b) s.bikeId = b;
     s.setup = readSetup(r, 's_');
     const copy = Object.assign({}, s); delete copy._d;
@@ -3049,7 +3078,7 @@ const PC = {
   async files(dir, depth = 2, out = []) {
     for await (const [name, h] of dir.entries()) {
       if (h.kind === 'file' && /\.(xlsx|xls|csv|json)$/i.test(name) && !name.startsWith('~$')) out.push(h);
-      else if (h.kind === 'directory' && depth > 0 && !name.startsWith('.')) await this.files(h, depth - 1, out);
+      else if (h.kind === 'directory' && depth > 0 && !name.startsWith('.') && !/^(arrivi|importati)$/i.test(name)) await this.files(h, depth - 1, out);
     }
     return out;
   },
