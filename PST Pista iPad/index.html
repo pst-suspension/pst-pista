@@ -760,6 +760,12 @@ canvas.chart.tall{height:320px}
 .hs:hover{background:var(--panel2)}
 .swatch{display:inline-block;width:14px;height:4px;border-radius:2px;margin-right:6px;vertical-align:middle}
 .dot{display:inline-block;width:12px;height:12px;border-radius:50%;flex:none;vertical-align:middle}
+.tbl tr.refrow td{background:#ffffff10;font-weight:600}
+.tbl .dot{margin-right:6px}
+button.mini{padding:2px 8px;font-size:12px;min-height:0}
+.pp-chk{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+.pp-chk .swatch{width:16px;height:6px;margin:0}
+td.bad{color:var(--bad, #ff6b6b)}
 .dl{display:inline-flex;align-items:center;gap:7px;white-space:nowrap}
 .cmpbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:-4px 0 12px}
 .cmpbar .lbl{color:var(--muted);font-size:13px}
@@ -1482,8 +1488,256 @@ break;case"<bookViews":;case"<bookViews>":;case"</bookViews>":break;case"<workbo
     return passes;
   }
 
+  /* ---------------------------------------------------------- tratto: giro per giro
+     Confronta i passaggi in un tratto (giri della stessa sessione o di sessioni diverse) su una griglia in metri
+     lungo la traiettoria di riferimento (il passaggio più veloce, o quello scelto). Per ogni passaggio:
+     scostamento laterale dalla traiettoria di riferimento (+ = verso l'interno della curva), velocità, tempo
+     guadagnato o perso metro per metro, posizione delle sospensioni e bilanciamento. Il tempo perso si divide in
+     «traiettoria» (strada in più o in meno alla velocità media del passaggio) e «velocità» (il resto). */
+  const GPS_TOL = 1.5;   // m: sotto questo scostamento medio le traiettorie sono uguali entro la precisione del GPS
+
+  function passGeom(s, pass, A) {
+    const mlon = MLAT * Math.cos(A.lat * Math.PI / 180);
+    const idx = fixIndices(s, pass.i0, pass.i1);
+    if (idx[0] !== pass.i0) idx.unshift(pass.i0);
+    if (idx[idx.length - 1] !== pass.i1) idx.push(pass.i1);
+    const pts = [];
+    let lastLa = NaN, lastLo = NaN;
+    for (const i of idx) {
+      let la = s.lat[i], lo = s.lon[i];
+      if (!Number.isFinite(la) || la === 0) { la = lastLa; lo = lastLo; }
+      if (!Number.isFinite(la)) continue;
+      lastLa = la; lastLo = lo;
+      pts.push({ i, x: (lo - A.lon) * mlon, y: (la - A.lat) * MLAT, lat: la, lon: lo });
+    }
+    let acc = 0;
+    pts.forEach((p, k) => { if (k) acc += Math.hypot(p.x - pts[k - 1].x, p.y - pts[k - 1].y); p.s = acc; });
+    return pts;
+  }
+
+  // proiezione di ogni fix sulla traiettoria di riferimento: metri lungo il riferimento e scostamento laterale
+  function projectOn(ref, pts) {
+    let j = 0, sMax = 0;
+    return pts.map((p) => {
+      let best = null;
+      const lo = Math.max(0, j - 3), hi = Math.min(ref.length - 2, j + 60);
+      for (let t = lo; t <= hi; t++) {
+        const a = ref[t], b = ref[t + 1];
+        const bx = b.x - a.x, by = b.y - a.y, L2 = bx * bx + by * by;
+        if (!L2) continue;
+        const u = Math.max(0, Math.min(1, ((p.x - a.x) * bx + (p.y - a.y) * by) / L2));
+        const qx = a.x + u * bx, qy = a.y + u * by, d = Math.hypot(p.x - qx, p.y - qy);
+        if (!best || d < best.d) {
+          const cr = bx * (p.y - a.y) - by * (p.x - a.x);        // > 0: a sinistra del senso di marcia
+          best = { d, t, s: a.s + u * (b.s - a.s), e: cr >= 0 ? d : -d };
+        }
+      }
+      if (!best) return { s: sMax, e: NaN };
+      j = best.t;
+      sMax = Math.max(sMax, best.s);
+      return { s: sMax, e: best.e };
+    });
+  }
+
+  // curvatura della traiettoria di riferimento sulla griglia: +1 curva a sinistra, -1 a destra, 0 rettilineo
+  function turnSide(ref, grid) {
+    const at = (sv) => {
+      let k = 1; while (k < ref.length - 1 && ref[k].s < sv) k++;
+      const a = ref[k - 1], b = ref[k], u = b.s > a.s ? (sv - a.s) / (b.s - a.s) : 0;
+      return { x: a.x + u * (b.x - a.x), y: a.y + u * (b.y - a.y) };
+    };
+    const L = ref[ref.length - 1].s, h = 6;
+    return grid.map((sv) => {
+      const p0 = at(Math.max(0, sv - h)), p1 = at(sv), p2 = at(Math.min(L, sv + h));
+      const h1 = Math.atan2(p1.x - p0.x, p1.y - p0.y), h2 = Math.atan2(p2.x - p1.x, p2.y - p1.y);
+      let dth = h2 - h1; while (dth > Math.PI) dth -= 2 * Math.PI; while (dth < -Math.PI) dth += 2 * Math.PI;
+      const span = Math.hypot(p2.x - p0.x, p2.y - p0.y) / 2 || 1;
+      const k = dth / span;                                     // 1/m, positivo = gira a destra (heading cresce)
+      return Math.abs(k) < 1 / 90 ? 0 : (k > 0 ? -1 : 1);
+    });
+  }
+
+  function corr(a, b) {
+    const ok = a.map((v, i) => Number.isFinite(v) && Number.isFinite(b[i]));
+    const x = a.filter((_, i) => ok[i]), y = b.filter((_, i) => ok[i]), n = x.length;
+    if (n < 4) return NaN;
+    const mx = x.reduce((p, q) => p + q, 0) / n, my = y.reduce((p, q) => p + q, 0) / n;
+    let sxy = 0, sxx = 0, syy = 0;
+    for (let i = 0; i < n; i++) { sxy += (x[i] - mx) * (y[i] - my); sxx += (x[i] - mx) ** 2; syy += (y[i] - my) ** 2; }
+    return sxx > 0 && syy > 0 ? sxy / Math.sqrt(sxx * syy) : NaN;
+  }
+
+  /* items = [{key, group, s (sessione grezza), P, pass:{i0,i1,lap,len,dur}}]; A = inizio del tratto.
+     opt.ref = chiave del passaggio di riferimento (altrimenti il più veloce). */
+  function passStudy(items, A, opt) {
+    opt = opt || {};
+    const ok = items.filter((it) => it.pass && it.pass.i1 > it.pass.i0);
+    if (!ok.length) return null;
+    const ref = ok.find((it) => it.key === opt.ref) || ok.slice().sort((a, b) => a.pass.dur - b.pass.dur)[0];
+    const refPts = passGeom(ref.s, ref.pass, A);
+    if (refPts.length < 3) return null;
+    const L = refPts[refPts.length - 1].s;
+    const step = Math.max(0.5, Math.min(2, L / 300));
+    const grid = [];
+    for (let v = 0; v <= L + 1e-6; v += step) grid.push(v);
+    const side = turnSide(refPts, grid);
+    const nCurve = side.filter((v) => v !== 0).length;
+
+    const one = (it) => {
+      const s = it.s, P = params(it.P), p = it.pass, fs = s.fs;
+      const d = derived(s, P);
+      const pts = passGeom(s, p, A);
+      if (pts.length < 3) return null;
+      const pr = projectOn(refPts, pts);
+      // metri sul riferimento e scostamento, campione per campione
+      const n = p.i1 - p.i0 + 1, sAt = new Float64Array(n), eAt = new Float64Array(n);
+      for (let k = 0; k < pts.length; k++) {
+        const a = pts[k], b = pts[k + 1] || pts[k], ia = a.i - p.i0, ib = b.i - p.i0;
+        const qa = pr[k], qb = pr[k + 1] || pr[k];
+        for (let m = ia; m <= Math.max(ia, ib) && m < n; m++) {
+          const u = ib > ia ? (m - ia) / (ib - ia) : 0;
+          sAt[m] = qa.s + u * (qb.s - qa.s); eAt[m] = qa.e + u * (qb.e - qa.e);
+        }
+      }
+      // medie mobili su 1 s per il bilanciamento (come balanceRange)
+      const h = Math.max(1, Math.round(fs / 2)), a0 = Math.max(0, p.i0 - h), b0 = Math.min(s.n - 1, p.i1 + h);
+      const cf = new Float64Array(b0 - a0 + 2), cr = new Float64Array(b0 - a0 + 2);
+      for (let i = a0; i <= b0; i++) { cf[i - a0 + 1] = cf[i - a0] + s.front[i]; cr[i - a0 + 1] = cr[i - a0] + s.rear[i]; }
+      const bilAt = (i) => {
+        const lo = Math.max(a0, i - h), hi = Math.min(b0, i + h), m = hi - lo + 1;
+        const mf = (cf[hi - a0 + 1] - cf[lo - a0]) / m, mr = (cr[hi - a0 + 1] - cr[lo - a0]) / m;
+        return (mr - P.sagPost) / P.corsaPost * 100 - (mf - P.sagAnt) / P.corsaAnt * 100;
+      };
+      const lerp = (arr, x) => { const i = Math.floor(x), u = x - i; const v0 = arr[i], v1 = arr[Math.min(arr.length - 1, i + 1)]; return Number.isFinite(v0) && Number.isFinite(v1) ? v0 + u * (v1 - v0) : v0; };
+      const out = { t: [], spe: [], e: [], front: [], rear: [], bil: [], vF: [], vR: [] };
+      let m = 0;
+      for (const g of grid) {
+        while (m < n - 1 && sAt[m + 1] < g) m++;
+        if (sAt[n - 1] < g - step || (m === 0 && sAt[0] > g + step)) { Object.keys(out).forEach((k) => out[k].push(NaN)); continue; }
+        const m1 = Math.min(n - 1, m + 1), u = sAt[m1] > sAt[m] ? Math.max(0, Math.min(1, (g - sAt[m]) / (sAt[m1] - sAt[m]))) : 0;
+        const x = m + u, i = p.i0 + x;
+        out.t.push(x / fs); out.e.push(lerp(eAt, x)); out.spe.push(lerp(s.spe, i));
+        out.front.push(lerp(s.front, i)); out.rear.push(lerp(s.rear, i));
+        out.vF.push(lerp(d.vFront, i)); out.vR.push(lerp(d.vRearShaft, i));
+        out.bil.push(bilAt(Math.round(i)));
+      }
+      const fin = (a) => a.filter(Number.isFinite);
+      const mean = (a) => { const q = fin(a); return q.length ? q.reduce((u, v) => u + v, 0) / q.length : NaN; };
+      const win = (a, from, to) => mean(a.filter((_, k) => grid[k] >= from && grid[k] <= to));
+      const sp = out.spe, w = Math.min(5, L / 6);
+      let vmin = Infinity, sVmin = NaN;
+      sp.forEach((v, k) => { if (Number.isFinite(v) && v < vmin) { vmin = v; sVmin = grid[k]; } });
+      const inside = nCurve ? mean(out.e.map((v, k) => (side[k] ? v * side[k] : NaN))) : NaN;
+      const len = d.dist[p.i1] - d.dist[p.i0];
+      const mask = new Uint8Array(s.n); mask.fill(1, p.i0, p.i1 + 1);
+      const an = analyze(s, P, mask);
+      return {
+        key: it.key, group: it.group, lap: p.lap, dur: p.dur, len, P, prof: out,
+        vIn: win(sp, 0, w), vOut: win(sp, L - w, L), vMin: Number.isFinite(vmin) ? vmin : NaN, sVmin,
+        vMean: len > 0 && p.dur > 0 ? len / p.dur * 3.6 : NaN,
+        eMean: mean(out.e.map(Math.abs)), eMax: Math.max(...fin(out.e.map(Math.abs)), 0), inside,
+        bil: an.bilanciamento, bilTesto: an.bilanciamentoTesto,
+        fMed: an.front.mediaPct, fMax: an.front.max / P.corsaAnt * 100, rMed: an.rear.mediaPct, rMax: an.rear.max / P.corsaPost * 100,
+        fondoF: an.front.fondo, fondoR: an.rear.fondo,
+        vFc: an.velAnt.comp.max, vRc: an.velPostStelo.comp.max,
+        lla: pts.map((q) => [q.lat, q.lon]),
+      };
+    };
+    const rows = ok.map(one).filter(Boolean);
+    const R = rows.find((r) => r.key === ref.key);
+    if (!R) return null;
+    const thirds = [L / 3, 2 * L / 3, L];
+    const tAt = (r, g) => { let k = Math.min(grid.length - 1, Math.round(g / step)); while (k > 0 && !Number.isFinite(r.prof.t[k])) k--; return r.prof.t[k]; };
+    rows.forEach((r) => {
+      r.isRef = r === R;
+      r.dt = r.dur - R.dur;
+      r.dtProf = r.prof.t.map((v, k) => v - R.prof.t[k]);
+      const d3 = thirds.map((g) => tAt(r, g) - tAt(R, g));
+      r.dtParts = [d3[0], d3[1] - d3[0], d3[2] - d3[1]];          // entrata, centro, uscita
+      r.dLen = r.len - R.len;
+      r.dtLine = Number.isFinite(r.vMean) && r.vMean > 0 ? r.dLen / (r.vMean / 3.6) : 0;
+      r.dtSpeed = r.dt - r.dtLine;
+      r.lineaDiversa = r.eMean > GPS_TOL || Math.abs(r.dLen) > Math.max(1.5, 0.02 * R.len) ||
+        (Number.isFinite(r.inside) && Number.isFinite(R.inside) && Math.abs(r.inside - R.inside) > GPS_TOL);
+    });
+    // che cosa va insieme al tempo nel tratto (con almeno 4 passaggi)
+    const feats = [['vMin', 'velocità minima'], ['vIn', "velocità d'entrata"], ['vOut', "velocità d'uscita"],
+      ['inside', 'traiettoria più interna'], ['len', 'strada percorsa'], ['bil', 'bilanciamento'],
+      ['fMed', 'affondamento forcella'], ['rMed', 'affondamento mono']];
+    const dur = rows.map((r) => r.dur);
+    const links = feats.map(([k, name]) => ({ k, name, r: corr(rows.map((x) => x[k]), dur) }))
+      .filter((x) => Number.isFinite(x.r)).sort((a, b) => Math.abs(b.r) - Math.abs(a.r));
+    return { grid, step, L, side, nCurve, ref: R, rows: rows.sort((a, b) => a.dur - b.dur), links, refPts };
+  }
+
+  /* testi della diagnosi: per passaggio (rispetto al riferimento) e conclusioni generali */
+  function passStudyText(st, nameOf) {
+    const fx = (v, d = 1, sg = false) => (Number.isFinite(v) ? ((sg && v > 0 ? '+' : '') + v.toFixed(d)).replace('.', ',').replace('-', '−') : '—');
+    const R = st.ref, out = {};
+    st.rows.forEach((r) => {
+      if (r.isRef) { out[r.key] = [r.dur === st.rows[0].dur ? 'Riferimento: il passaggio più veloce.' : 'Riferimento scelto da te.']; return; }
+      const t = [];
+      const verbo = r.dt >= 0 ? 'perde' : 'guadagna';
+      const parts = ['in entrata', 'a centro tratto', 'in uscita'];
+      const big = r.dtParts.map((v, i) => [v, i]).filter(([v]) => Number.isFinite(v)).sort((a, b) => (r.dt >= 0 ? b[0] - a[0] : a[0] - b[0]))[0];
+      if (Math.abs(r.dt) < 0.05) t.push('Stesso tempo (entro 0,05 s).');
+      else t.push(`${verbo === 'perde' ? 'Perde' : 'Guadagna'} ${fx(Math.abs(r.dt), 2)} s` + (big && Math.abs(big[0]) > 0.5 * Math.abs(r.dt) ? `, soprattutto ${parts[big[1]]}` : '') + '.');
+      if (Math.abs(r.dt) >= 0.05) {
+        const share = r.dt ? Math.max(0, Math.min(1, r.dtLine / r.dt)) : 0;
+        if (r.lineaDiversa && share >= 0.5) t.push(`Conta di più la traiettoria: ${fx(Math.abs(r.dLen), 1)} m di strada ${r.dLen > 0 ? 'in più' : 'in meno'} (${fx(r.dtLine, 2, true)} s).`);
+        else if (r.lineaDiversa) t.push(`Traiettoria diversa (in media ${fx(r.eMean, 1)} m dal riferimento) ma pesa poco: conta la velocità (${fx(r.dtSpeed, 2, true)} s).`);
+        else t.push(`Stessa traiettoria entro la precisione del GPS: la differenza è di velocità.`);
+      } else if (r.lineaDiversa) t.push(`Traiettoria diversa (${fx(r.dLen, 1, true)} m di strada) ma stesso tempo: ${r.dLen > 0 ? 'fa più strada andando più forte' : 'fa meno strada andando più piano'}.`);
+      const dv = [['vIn', "entra"], ['vMin', 'in curva tiene'], ['vOut', 'esce']].map(([k, w]) => [w, r[k] - R[k]]).filter(([, v]) => Number.isFinite(v) && Math.abs(v) >= 2);
+      if (dv.length) t.push(dv.map(([w, v]) => `${w} ${fx(Math.abs(v), 0)} km/h ${v > 0 ? 'più veloce' : 'più piano'}`).join(', ').replace(/^./, (c) => c.toUpperCase()) + '.');
+      if (Number.isFinite(r.inside) && Number.isFinite(R.inside) && Math.abs(r.inside - R.inside) > GPS_TOL)
+        t.push(`In curva sta ${fx(Math.abs(r.inside - R.inside), 1)} m più ${r.inside > R.inside ? "all'interno" : "all'esterno"}.`);
+      const db = r.bil - R.bil;
+      if (Number.isFinite(db) && Math.abs(db) >= 3) t.push(`Bilanciamento ${fx(db, 1, true)} punti: ${db > 0 ? 'più carica sul posteriore' : "più carica sull'anteriore"}.`);
+      if (Math.abs(r.fMed - R.fMed) >= 5) t.push(`Forcella ${r.fMed > R.fMed ? 'più affondata' : 'più alta'} (${fx(r.fMed - R.fMed, 0, true)}% della corsa).`);
+      if (Math.abs(r.rMed - R.rMed) >= 5) t.push(`Mono ${r.rMed > R.rMed ? 'più affondato' : 'più alto'} (${fx(r.rMed - R.rMed, 0, true)}% della corsa).`);
+      out[r.key] = t;
+    });
+    // conclusioni
+    const C_ = [];
+    const rows = st.rows, n = rows.length;
+    const others = rows.filter((r) => !r.isRef && Math.abs(r.dt) >= 0.05);
+    if (others.length) {
+      const line = others.reduce((a, r) => a + Math.max(0, Math.min(1, r.dt ? r.dtLine / r.dt : 0)), 0) / others.length;
+      const sameLine = others.filter((r) => !r.lineaDiversa).length;
+      C_.push(`Rispetto al riferimento, in media ${fx(line * 100, 0)}% della differenza di tempo viene dalla traiettoria (strada in più o in meno) e ${fx(100 - line * 100, 0)}% dalla velocità.` +
+        (sameLine ? ` ${sameLine} passaggi su ${others.length} hanno la stessa traiettoria entro la precisione del GPS (circa ${fx(GPS_TOL, 1)} m).` : ''));
+    }
+    const strong = st.links.filter((x) => Math.abs(x.r) >= 0.6).slice(0, 2);
+    if (n >= 4 && strong.length) {
+      C_.push('Sui ' + n + ' passaggi il tempo nel tratto va insieme a: ' + strong.map((x) => {
+        const faster = x.r < 0 ? 'più alta' : 'più bassa';
+        const word = x.k === 'inside' ? (x.r < 0 ? 'più interna' : 'più esterna') : x.k === 'len' ? (x.r > 0 ? 'più corta' : 'più lunga')
+          : x.k === 'bil' ? (x.r < 0 ? 'più verso il posteriore' : "più verso l'anteriore") : faster;
+        return `${x.name} (${word} = più veloce, r ${fx(x.r, 2)})`;
+      }).join('; ') + '.');
+    } else if (n >= 4) C_.push(`Sui ${n} passaggi nessuna grandezza spiega da sola il tempo nel tratto (correlazioni deboli): le differenze sono piccole o miste.`);
+    else C_.push('Con meno di 4 passaggi non calcolo le correlazioni: aggiungi giri o sessioni a confronto.');
+    const bl = st.links.find((x) => x.k === 'bil');
+    // sospensioni a parità di velocità: sessioni diverse con passaggi simili
+    const groups = Array.from(new Set(rows.map((r) => r.group)));
+    if (groups.length > 1) {
+      const sim = rows.filter((r) => Math.abs(r.vMin - R.vMin) <= 3 && Math.abs(r.vIn - R.vIn) <= 4);
+      const byG = groups.map((g) => ({ g, r: sim.filter((r) => r.group === g) })).filter((x) => x.r.length);
+      if (byG.length > 1) {
+        const m = byG.map((x) => ({ g: x.g, bil: x.r.reduce((a, r) => a + r.bil, 0) / x.r.length, f: x.r.reduce((a, r) => a + r.fMed, 0) / x.r.length, rr: x.r.reduce((a, r) => a + r.rMed, 0) / x.r.length, n: x.r.length }));
+        const span = Math.max(...m.map((x) => x.bil)) - Math.min(...m.map((x) => x.bil));
+        C_.push(`A parità di velocità (entro 3 km/h dal riferimento) il bilanciamento medio è ` +
+          m.map((x) => `${nameOf ? nameOf(x.g) : x.g} ${fx(x.bil, 1, true)} (${x.n} pass.)`).join(', ') + '. ' +
+          (span >= 3 ? 'La differenza tra le sessioni non dipende dalla velocità: viene dall\'assetto (setup, molle, sag).' : 'Tra le sessioni l\'assetto si comporta allo stesso modo: le differenze vengono dal modo di guidare.'));
+      } else C_.push('Tra le sessioni non ci sono passaggi a velocità simile da confrontare a parità di condizioni.');
+    }
+    if (bl && n >= 4 && Math.abs(bl.r) < 0.4) C_.push('Il bilanciamento non cambia con il tempo nel tratto: non è lui a far andare più forte o più piano.');
+    return { rows: out, conclusioni: C_ };
+  }
+
   const api = { parseRows, parseMotoklikDate, parseLapTime, analyze, lapTable, lapNumbers, mapPoints, hotspots,
-    sagTrace, lapTrace, rangeTrace, balanceRange, lapFixes, fixIndices, headingOf, alignLap, segmentPasses,
+    sagTrace, lapTrace, rangeTrace, balanceRange, lapFixes, fixIndices, headingOf, alignLap, segmentPasses, passStudy, passStudyText,
     params, DEFAULT_PARAMS, fmtTime, balanceLabel, num, deriv };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.PSTCore = api;
@@ -2700,6 +2954,7 @@ function setSegment(A, B) {
   if (!passes.length) { toast('In questo tratto non trovo passaggi della sessione: riprova', 3500); S.mapPick = 1; S.segA = null; render(); return; }
   const lens = passes.map((p) => p.len).sort((a, b) => a - b);
   S.mapSeg = { A, B, len: lens[Math.floor(lens.length / 2)] };
+  S.ppRef = null; S.ppShow = null;
   S.mapPick = 0; S.segA = null;
   render();
   setTimeout(() => { const el = $('#segPanel'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); }, 150);
@@ -2838,12 +3093,126 @@ function segCharts(D) {
   chart($('#cSegVF'), Object.assign({ series: vser('vF'), yunit: ' m/s', yfmt: vfmt('vF'), tipfmt: (v) => f(v, 2, true) }, base));
   chart($('#cSegVR'), Object.assign({ series: vser('vR'), yunit: ' m/s', yfmt: vfmt('vR'), tipfmt: (v) => f(v, 2, true) }, base));
 }
+/* --- tratto: giro per giro (traiettoria, velocità, sospensioni, bilanciamento) */
+const PP_COL = ['#ffffff', '#4ea1ff', '#ff6b6b', '#5bd27c', '#ffb347', '#b48cff', '#3fd0d0', '#f78fb3', '#e9d758', '#ff8c42', '#8fd694', '#a0c4ff'];
+let PPMAP = null;
+function ppItems(D) {
+  return D.flatMap((x) => {
+    const timed = x.passes.filter((p) => p.lap > 0);
+    return (timed.length ? timed : x.passes).map((p) => ({ key: `${x.s.id}:${p.lap}:${p.i0}`, group: x.s.id, s: x.raw, P: x.P, pass: p, sess: x.s }));
+  });
+}
+function ppName(st, r) {
+  const s = S.sessions.find((x) => x.id === r.group);
+  const many = new Set(st.rows.map((q) => q.group)).size > 1;
+  return `${many && s ? sessShort(s) + ' · ' : ''}giro ${r.lap}`;
+}
+function ppDefaultShow(st) {
+  const rows = st.rows, keys = [st.ref.key];
+  const groups = Array.from(new Set(rows.map((r) => r.group)));
+  if (groups.length > 1) groups.forEach((g) => { const b = rows.find((r) => r.group === g); if (b && !keys.includes(b.key)) keys.push(b.key); });
+  else if (rows.length > 1) [rows[Math.floor((rows.length - 1) / 2)], rows[rows.length - 1]].forEach((r) => { if (!keys.includes(r.key)) keys.push(r.key); });
+  return keys;
+}
+function ppRender(D) {
+  const host = $('#ppStudy');
+  if (!host) return;
+  const items = ppItems(D);
+  const st = items.length ? C.passStudy(items, S.mapSeg.A, { ref: S.ppRef }) : null;
+  if (!st || st.rows.length < 2) {
+    host.innerHTML = `<div class="card" style="margin-top:12px"><h3>Giro per giro nel tratto</h3><p class="muted" style="margin:0">Servono almeno due passaggi nel tratto (più giri della sessione, o sessioni a confronto).</p></div>`;
+    return;
+  }
+  const keys = new Set(st.rows.map((r) => r.key));
+  let show = (S.ppShow || []).filter((k) => keys.has(k));
+  if (!show.length) show = ppDefaultShow(st);
+  if (!show.includes(st.ref.key)) show.unshift(st.ref.key);
+  S.ppShow = show;
+  const colOf = (r) => (r.isRef ? PP_COL[0] : PP_COL[1 + (show.indexOf(r.key) - 1 + PP_COL.length - 1) % (PP_COL.length - 1)]);
+  const tx = C.passStudyText(st, (g) => sessShort(S.sessions.find((x) => x.id === g) || { data: '', ora: '', pista: '' }));
+  const R = st.ref, dom = Math.sign(st.side.reduce((a, v) => a + v, 0));
+  const best = st.rows[0];
+  const cell = (v, d, sg, unit) => (Number.isFinite(v) ? f(v, d, sg) + (unit || '') : '—');
+  const dcls = (v) => (!Number.isFinite(v) || Math.abs(v) < 0.05 ? '' : v > 0 ? 'bad' : 'ok');
+  const rowsHtml = st.rows.map((r) => {
+    const s = S.sessions.find((x) => x.id === r.group);
+    const on = show.includes(r.key);
+    const ins = Number.isFinite(r.inside) && !r.isRef && Number.isFinite(R.inside) ? r.inside - R.inside : NaN;
+    return `<tr class="${r.isRef ? 'refrow' : ''}">
+      <td><label class="pp-chk"><input type="checkbox" data-pp="${r.key}" ${on ? 'checked' : ''} ${r.isRef ? 'disabled' : ''}><span class="swatch" style="background:${on ? colOf(r) : 'transparent'};border:1px solid #5b6875"></span></label></td>
+      <td>${s ? `<span class="dot" style="background:${colorOf(s.id)}"></span>` : ''}${esc(ppName(st, r))}${r === best ? ' <span class="pill" style="font-size:11px">migliore</span>' : ''}</td>
+      <td>${f(r.dur, 2)} s</td><td class="${r.isRef ? '' : dcls(r.dt)}">${r.isRef ? 'rif.' : f(r.dt, 2, true) + ' s'}</td>
+      <td>${f(r.len, 0)} m${r.isRef ? '' : ` <small class="muted">(${f(r.dLen, 1, true)})</small>`}</td>
+      <td>${r.isRef ? '—' : f(r.eMean, 1) + ' m'}</td>
+      <td>${Number.isFinite(ins) ? (Math.abs(ins) < 0.5 ? 'uguale' : `${f(Math.abs(ins), 1)} m ${ins > 0 ? 'int.' : 'est.'}`) : '—'}</td>
+      <td>${cell(r.vIn, 0, false, '')}</td><td>${cell(r.vMin, 0, false, '')}</td><td>${cell(r.vOut, 0, false, '')}</td>
+      <td><span class="${r.bilTesto.cls}">${f(r.bil, 1, true)}</span></td>
+      <td>${f(r.fMed, 0)} / ${f(r.fMax, 0)}</td><td>${f(r.rMed, 0)} / ${f(r.rMax, 0)}</td>
+      <td>${r.fondoF} / ${r.fondoR}</td>
+      <td>${r.isRef ? '<b>rif.</b>' : `<button class="mini" data-pref="${r.key}">rif.</button>`}</td></tr>`;
+  }).join('');
+  const diag = st.rows.filter((r) => show.includes(r.key)).map((r) => `<div class="list-item" style="align-items:flex-start"><span class="swatch" style="background:${colOf(r)};margin-top:5px"></span>
+      <div class="grow"><div class="t">${esc(ppName(st, r))} · ${f(r.dur, 2)} s</div><div class="s" style="white-space:normal;overflow:visible;text-overflow:clip">${esc((tx.rows[r.key] || []).join(' '))}</div></div></div>`).join('');
+  const sideTxt = dom ? '+ = verso l\'interno della curva' : '+ = a sinistra nel senso di marcia';
+  host.innerHTML = `<div class="card" style="margin-top:12px"><h3>Giro per giro nel tratto: traiettoria, velocità, sospensioni</h3>
+    <div class="note" style="margin-top:0"><b>Cosa dicono i dati</b><ul style="margin:6px 0 0 18px;padding:0">${tx.conclusioni.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div>
+    <div class="grid2" style="grid-template-columns:minmax(0,1.3fr) minmax(260px,1fr);margin-top:10px">
+      <div><div id="ppMap" style="height:300px;border-radius:10px"></div><div class="legend">Traiettorie dei passaggi spuntati · A e B = inizio e fine del tratto</div></div>
+      <div>${diag}</div>
+    </div>
+    <div class="scroll" style="margin-top:10px"><table class="tbl" style="min-width:1100px">
+      <thead><tr><th>Grafico</th><th>Passaggio</th><th>Tempo</th><th>Δ rif.</th><th>Strada</th><th>Scost. medio</th><th>In curva</th><th>V entrata<br><small>km/h</small></th><th>V minima<br><small>km/h</small></th><th>V uscita<br><small>km/h</small></th><th>Bilanc.<br><small>punti</small></th><th>Forcella<br><small>media / max %</small></th><th>Mono<br><small>media / max %</small></th><th>Fondo<br><small>F / M</small></th><th></th></tr></thead>
+      <tbody>${rowsHtml}</tbody></table></div>
+    <p class="note">Tutti i passaggi nel tratto dei giri cronometrati${D.length > 1 ? ' delle sessioni a confronto' : ''}, dal più veloce. Il riferimento (riga bianca) è il più veloce: con <b>rif.</b> ne scegli un altro. Scostamento = distanza media dalla traiettoria del riferimento; «In curva» = quanto sta più all'interno o all'esterno. Il GPS sbaglia di circa 1–2 m: scostamenti sotto 1,5 m sono la stessa traiettoria. Spunta <b>Grafico</b> per vedere un passaggio nei grafici e sulla mappa.</p></div>
+  <div class="grid2" style="margin-top:12px">
+    <div class="card"><h3>Tempo guadagnato o perso sul riferimento</h3><canvas class="chart" id="cPPdt"></canvas><p class="note">Sopra lo zero = in ritardo. Dove la linea sale si perde tempo.</p></div>
+    <div class="card"><h3>Velocità della moto</h3><canvas class="chart" id="cPPv"></canvas></div>
+    <div class="card"><h3>Scostamento dalla traiettoria del riferimento</h3><canvas class="chart" id="cPPe"></canvas><p class="note">${sideTxt}. Banda ±1,5 m = precisione del GPS.</p></div>
+    <div class="card"><h3>Bilanciamento</h3><canvas class="chart" id="cPPb"></canvas><p class="note">Negativo carica l'anteriore, positivo il posteriore (media su 1 s).</p></div>
+    <div class="card"><h3>Forcella: posizione</h3><canvas class="chart" id="cPPf"></canvas></div>
+    <div class="card"><h3>Mono: posizione (ruota)</h3><canvas class="chart" id="cPPr"></canvas></div>
+  </div>`;
+  // grafici su metri del riferimento
+  const sel = st.rows.filter((r) => show.includes(r.key)).sort((a, b) => (a.isRef ? -1 : b.isRef ? 1 : 0));
+  const base = { xmin: 0, xmax: st.L, xlabel: "metri lungo la traiettoria del riferimento", xunit: ' m' };
+  const ser = (fn) => sel.map((r) => ({ name: ppName(st, r), x: st.grid, y: fn(r), color: colOf(r), width: r.isRef ? 2.4 : 1.7 }));
+  const P0 = R.P;
+  chart($('#cPPdt'), Object.assign({ series: ser((r) => r.dtProf), yunit: ' s', tipfmt: (v) => f(v, 2, true), yfmt: (v) => f(v, 2) }, base));
+  chart($('#cPPv'), Object.assign({ series: ser((r) => r.prof.spe), yunit: ' km/h', tipfmt: (v) => f(v, 0) }, base));
+  chart($('#cPPe'), Object.assign({ series: ser((r) => r.prof.e.map((v, k) => v * (st.side[k] || dom || 1))), yunit: ' m', tipfmt: (v) => f(v, 1, true),
+    hlines: [{ y: 1.5, color: '#5b6875' }, { y: -1.5, color: '#5b6875' }] }, base));
+  chart($('#cPPb'), Object.assign({ series: ser((r) => r.prof.bil), yunit: ' punti', tipfmt: (v) => f(v, 1, true),
+    hlines: [{ y: P0.targetBil + P0.sogliaBil, color: '#5b6875' }, { y: P0.targetBil - P0.sogliaBil, color: '#5b6875' }] }, base));
+  chart($('#cPPf'), Object.assign({ series: ser((r) => r.prof.front), ymin: 0, yunit: ' mm', tipfmt: (v) => f(v, 0), hlines: [{ y: P0.sagAnt, color: ST_COL.sag }] }, base));
+  chart($('#cPPr'), Object.assign({ series: ser((r) => r.prof.rear), ymin: 0, yunit: ' mm', tipfmt: (v) => f(v, 0), hlines: [{ y: P0.sagPost, color: ST_COL.sag }] }, base));
+  // mappa del tratto
+  if (PPMAP) { PPMAP.remove(); PPMAP = null; }
+  if (typeof L_ !== 'undefined') {
+    PPMAP = L_.map('ppMap', { zoomControl: true, attributionControl: false, preferCanvas: true });
+    if (navigator.onLine) L_.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 21, maxNativeZoom: 19 }).addTo(PPMAP);
+    const all = [];
+    sel.slice().reverse().forEach((r) => {
+      all.push(...r.lla);
+      if (r.isRef) L_.polyline(r.lla, { color: '#000', weight: 7, opacity: 0.35, interactive: false }).addTo(PPMAP);
+      L_.polyline(r.lla, { color: colOf(r), weight: r.isRef ? 4 : 3, opacity: 0.95 }).bindTooltip(ppName(st, r)).addTo(PPMAP);
+    });
+    const mk = (q, t) => L_.marker([q.lat, q.lon], { interactive: false, icon: L_.divIcon({ className: '', html: `<div style="background:#fff;color:#0d1116;border:2px solid #0d1116;border-radius:6px;width:22px;height:22px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:12px">${t}</div>`, iconSize: [22, 22], iconAnchor: [11, 11] }) }).addTo(PPMAP);
+    mk(S.mapSeg.A, 'A'); mk(S.mapSeg.B, 'B');
+    if (all.length) PPMAP.fitBounds(L_.latLngBounds(all), { padding: [16, 16] });
+    setTimeout(() => PPMAP && PPMAP.invalidateSize(), 100);
+  }
+  $$('[data-pp]').forEach((c) => c.onchange = () => {
+    S.ppShow = c.checked ? S.ppShow.concat(c.dataset.pp) : S.ppShow.filter((k) => k !== c.dataset.pp);
+    ppRender(D);
+  });
+  $$('[data-pref]').forEach((b) => b.onclick = () => { S.ppRef = b.dataset.pref; ppRender(D); });
+}
 function afterMappa() {
   $('#mapLayer').onchange = (e) => { S.mapLayer = e.target.value; render(); };
   $('#mapLap').onchange = (e) => { S.mapLap = e.target.value === 'media' ? 'media' : +e.target.value; render(); };
   $('#segPick').onclick = () => { S.mapPick = S.mapPick ? 0 : 1; S.segA = null; render(); };
   const clr = $('#segClear');
-  if (clr) clr.onclick = () => { S.mapSeg = null; render(); };
+  if (clr) clr.onclick = () => { S.mapSeg = null; S.ppRef = null; S.ppShow = null; render(); };
   const P = paramsFor(S.cur), L = LAYERS[S.mapLayer];
   const seg = S.mapLap === 'media' ? 'giri' : S.mapLap;
   const pts = C.mapPoints(S.curData, P, seg);
@@ -2920,7 +3289,7 @@ function afterMappa() {
     <div class="s">${desc(c)} · ${f(c.spe, 0)} km/h${S.mapLap === 'media' ? ' · ' + c.giri + ' giri' : ''}</div></div><button class="an" data-an="${i}">Analizza</button></div>`).join('') : '<p class="muted">Nessun punto critico.</p>';
   $$('#hotList .hs').forEach((el) => el.onclick = (e) => { if (e.target.closest('[data-an]')) return; const c = picked[+el.dataset.i]; MAP.setView([c.lat, c.lon], 19); });
   $$('#hotList [data-an]').forEach((b) => b.onclick = (e) => { e.stopPropagation(); segAround(picked[+b.dataset.an]); });
-  if (D) { $('#segPanel').innerHTML = segPanel(D); segCharts(D); }
+  if (D) { $('#segPanel').innerHTML = segPanel(D) + '<div id="ppStudy"></div>'; segCharts(D); ppRender(D); }
   setTimeout(() => MAP && MAP.invalidateSize(), 100);
 }
 
