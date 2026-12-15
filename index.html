@@ -1736,8 +1736,218 @@ break;case"<bookViews":;case"<bookViews>":;case"</bookViews>":break;case"<workbo
     return { rows: out, conclusioni: C_ };
   }
 
+
+  /* ---------------------------------------------------------- minisettori: dove si guadagna e si perde
+     I giri interi (della sessione aperta e di quelle a confronto) sono messi metro per metro sulla traiettoria del
+     giro di riferimento (il migliore), come nel tratto. La pista è divisa in minisettori dalla sua forma: curve a
+     destra, curve a sinistra e rettilinei (i rettilinei lunghi in più pezzi). Per ogni giro e settore: tempo,
+     differenza dal giro migliore e dal miglior settore di tutti i giri (il «giro ideale» è la somma dei migliori
+     settori), velocità della moto, posizione e velocità di forcella e mono, bilanciamento, fondocorsa. */
+  function sectorsOf(grid, side, step, L) {
+    const n = grid.length;
+    const val = Array.from(side);
+    // tratti di curva o di rettilineo più corti di 20 m: vanno con quello prima (o dopo, se sono il primo)
+    const runsOf = () => { const r = []; let a = 0; for (let k = 1; k <= n; k++) if (k === n || val[k] !== val[a]) { r.push([a, k - 1, val[a]]); a = k; } return r; };
+    let runs = runsOf();
+    for (let it = 0; it < 50; it++) {
+      let changed = false;
+      runs.forEach(([a, b], q) => {
+        if ((b - a + 1) * step >= 20 || runs.length < 2) return;
+        const v = a > 0 ? val[a - 1] : val[b + 1];
+        if (v === val[a]) return;
+        for (let k = a; k <= b; k++) val[k] = v;
+        changed = true;
+      });
+      runs = runsOf();
+      if (!changed) break;
+    }
+    // rettilinei e curve lunghe: pezzi di al massimo 120 m
+    const out = [];
+    runs.forEach(([a, b, v]) => {
+      const len = (b - a + 1) * step, parts = Math.max(1, Math.round(len / 120));
+      for (let p = 0; p < parts; p++) {
+        const ka = a + Math.round((b - a + 1) * p / parts), kb = p === parts - 1 ? b : a + Math.round((b - a + 1) * (p + 1) / parts) - 1;
+        out.push({ ka, kb, kind: v });
+      }
+    });
+    // non più di 24 settori: unisco i due vicini più corti
+    while (out.length > 24) {
+      let best = 0, bl = Infinity;
+      for (let q = 0; q < out.length - 1; q++) { const l = out[q + 1].kb - out[q].ka; if (l < bl) { bl = l; best = q; } }
+      out.splice(best, 2, { ka: out[best].ka, kb: out[best + 1].kb, kind: out[best].kind === out[best + 1].kind ? out[best].kind : 2 });
+    }
+    // i confini cadono a metà tra un settore e l'altro
+    return out.map((q, i) => {
+      const a = i === 0 ? 0 : grid[q.ka], b = i === out.length - 1 ? L : grid[Math.min(n - 1, out[i + 1].ka)];
+      const name = q.kind === 0 ? 'rettilineo' : q.kind === 1 ? 'curva a sinistra' : q.kind === -1 ? 'curva a destra' : 'curve';
+      return { n: i + 1, a, b, ka: Math.round(a / step), kb: Math.min(n - 1, Math.round(b / step)), kind: q.kind, name, label: `S${i + 1}` };
+    });
+  }
+
+  function sectorStats(s, P, d, j0, j1, fs) {
+    j0 = Math.max(0, Math.min(s.n - 1, j0)); j1 = Math.max(j0, Math.min(s.n - 1, j1));
+    let sf = 0, sr = 0, mf = -Infinity, mr = -Infinity, vmin = Infinity, sv = 0, nv = 0, nf = 0, nr = 0, n = 0;
+    const vfc = [], vfr = [], vrc = [], vrr = [];
+    const thF = P.corsaAnt * (1 - P.fondoPct / 100), thR = P.corsaPost * (1 - P.fondoPct / 100);
+    let inF = false, inR = false;
+    for (let i = j0; i <= j1; i++) {
+      const fv = s.front[i], rv = s.rear[i];
+      if (Number.isFinite(fv) && Number.isFinite(rv)) {
+        sf += fv; sr += rv; n++; if (fv > mf) mf = fv; if (rv > mr) mr = rv;
+        if (fv > thF && !inF) nf++; inF = fv > thF;
+        if (rv > thR && !inR) nr++; inR = rv > thR;
+      }
+      const sp = s.spe[i]; if (Number.isFinite(sp)) { if (sp < vmin) vmin = sp; sv += sp; nv++; }
+      const a = d.vFront[i], b = d.vRearShaft[i];
+      if (a > P.soglia_ferma) vfc.push(a); else if (a < -P.soglia_ferma) vfr.push(-a);
+      if (b > P.soglia_ferma) vrc.push(b); else if (b < -P.soglia_ferma) vrr.push(-b);
+    }
+    const p95 = (a) => (a.length ? quantile(sortedOf(a), 0.95) : 0);
+    const spAt = (i, w) => { let q = 0, c = 0; for (let k = Math.max(0, i - w); k <= Math.min(s.n - 1, i + w); k++) if (Number.isFinite(s.spe[k])) { q += s.spe[k]; c++; } return c ? q / c : NaN; };
+    const w = Math.max(1, Math.round(fs * 0.15));
+    const mfm = n ? sf / n : NaN, mrm = n ? sr / n : NaN;
+    return {
+      vIn: spAt(j0, w), vOut: spAt(j1, w), vMin: Number.isFinite(vmin) ? vmin : NaN, vMean: nv ? sv / nv : NaN,
+      fMed: mfm / P.corsaAnt * 100, rMed: mrm / P.corsaPost * 100, fMax: mf / P.corsaAnt * 100, rMax: mr / P.corsaPost * 100,
+      bil: (mrm - P.sagPost) / P.corsaPost * 100 - (mfm - P.sagAnt) / P.corsaAnt * 100,
+      vFc: p95(vfc), vFr: p95(vfr), vRc: p95(vrc), vRr: p95(vrr), fondoF: nf, fondoR: nr,
+    };
+  }
+
+  /* items = [{key, group, s, P, lap}] giri interi; opt.ref = chiave del giro di riferimento (altrimenti il migliore) */
+  function sectorStudy(items, opt) {
+    opt = opt || {};
+    const its = items.map((it) => {
+      const r = lapRange(it.s, it.lap);
+      if (!r) return null;
+      const d = derived(it.s, params(it.P));
+      return Object.assign({}, it, { pass: { i0: r[0], i1: r[1], lap: it.lap, len: d.dist[r[1]] - d.dist[r[0]], dur: (r[1] - r[0] + 1) / it.s.fs } });
+    }).filter((it) => it && it.pass.len > 50);
+    if (its.length < 2) return null;
+    const ref0 = its.find((it) => it.key === opt.ref) || its.slice().sort((a, b) => a.pass.dur - b.pass.dur)[0];
+    const fx = fixIndices(ref0.s, ref0.pass.i0, ref0.pass.i1);
+    if (fx.length < 20) return null;
+    const A = { lat: ref0.s.lat[fx[0]], lon: ref0.s.lon[fx[0]] };
+    const st = passStudy(its, A, { ref: ref0.key });
+    if (!st) return null;
+    const { grid, step, L } = st;
+    const secs = sectorsOf(grid, st.side, step, L);
+    const byKey = new Map(its.map((it) => [it.key, it]));
+    const tAt = (r, k, end) => {
+      const t = r.prof.t;
+      if (k <= 0) return 0;
+      if (k >= t.length - 1 && end) return r.dur;
+      let q = k; while (q > 0 && !Number.isFinite(t[q])) q--;
+      return Number.isFinite(t[q]) ? t[q] : NaN;
+    };
+    // giri che coprono tutta la traiettoria (un giro tagliato o sbagliato si scarta)
+    const rows = st.rows.filter((r) => {
+      const ok = r.prof.t.filter(Number.isFinite).length;
+      return ok > 0.9 * grid.length && r.eMean < 25;
+    });
+    if (rows.length < 2 || !rows.find((r) => r.isRef)) return null;
+    rows.forEach((r) => {
+      const it = byKey.get(r.key), P = params(it.P), d = derived(it.s, P), fs = it.s.fs;
+      r.sess = it.sess; r.it = it;
+      r.sec = secs.map((q, j) => {
+        const t0 = tAt(r, q.ka, false), t1 = tAt(r, q.kb, j === secs.length - 1);
+        const t = t1 - t0;
+        const st_ = sectorStats(it.s, P, d, it.pass.i0 + Math.round(t0 * fs), it.pass.i0 + Math.round(t1 * fs), fs);
+        let se = 0, ne = 0;
+        for (let k = q.ka; k <= q.kb; k++) if (Number.isFinite(r.prof.e[k])) { se += Math.abs(r.prof.e[k]); ne++; }
+        return Object.assign(st_, { t: t > 0 ? t : NaN, eMean: ne ? se / ne : NaN });
+      });
+    });
+    const R = rows.find((r) => r.isRef);
+    const best = secs.map((q, j) => {
+      let b = null;
+      rows.forEach((r) => { const t = r.sec[j].t; if (Number.isFinite(t) && (!b || t < b.sec[j].t)) b = r; });
+      return b;
+    });
+    const ideal = best.reduce((a, b, j) => a + (b ? b.sec[j].t : 0), 0);
+    rows.forEach((r) => {
+      r.sec.forEach((x, j) => { x.dRef = x.t - R.sec[j].t; x.dBest = best[j] ? x.t - best[j].sec[j].t : NaN; x.isBest = best[j] === r; });
+      r.secSum = r.sec.reduce((a, x) => a + (Number.isFinite(x.t) ? x.t : 0), 0);
+      r.toIdeal = r.dur - ideal;
+    });
+    // per settore: che cosa va insieme al tempo (con almeno 4 giri) e sessioni a confronto
+    const feats = [['vIn', "velocità d'entrata"], ['vMin', 'velocità minima'], ['vOut', "velocità d'uscita"],
+      ['bil', 'bilanciamento'], ['fMed', 'affondamento forcella'], ['rMed', 'affondamento mono'],
+      ['vFc', 'velocità forcella in compressione'], ['vRc', 'velocità mono in compressione']];
+    const groups = Array.from(new Set(rows.map((r) => r.group)));
+    const secInfo = secs.map((q, j) => {
+      const times = rows.map((r) => r.sec[j].t);
+      const links = rows.length >= 4 ? feats.map(([k, name]) => ({ k, name, r: corr(rows.map((r) => r.sec[j][k]), times) }))
+        .filter((x) => Number.isFinite(x.r)).sort((a, b) => Math.abs(b.r) - Math.abs(a.r)) : [];
+      const fin = times.filter(Number.isFinite), mean = fin.reduce((a, b) => a + b, 0) / (fin.length || 1);
+      const spread = fin.length ? Math.max(...fin) - Math.min(...fin) : 0;
+      let byG = null;
+      if (groups.length > 1) {
+        byG = groups.map((g) => {
+          const rr = rows.filter((r) => r.group === g && Number.isFinite(r.sec[j].t));
+          if (!rr.length) return null;
+          const m = (k) => rr.reduce((a, r) => a + r.sec[j][k], 0) / rr.length;
+          return { g, n: rr.length, t: m('t'), bil: m('bil'), fMed: m('fMed'), rMed: m('rMed'), vMin: m('vMin'), vFc: m('vFc'), vRc: m('vRc') };
+        }).filter(Boolean).sort((a, b) => a.t - b.t);
+      }
+      return Object.assign({}, q, { best: best[j], tBest: best[j] ? best[j].sec[j].t : NaN, mean, spread, links, byG });
+    });
+    return { grid, step, L, side: st.side, secs: secInfo, rows: rows.sort((a, b) => a.dur - b.dur), ref: R, ideal, refPts: st.refPts, groups };
+  }
+
+  /* testi dei minisettori: per il giro scelto contro il migliore ('ref') o contro i migliori settori ('ideal') */
+  function sectorText(ms, key, vs, nameOf) {
+    const fx = (v, d = 1, sg = false) => (Number.isFinite(v) ? ((sg && v > 0 ? '+' : '') + v.toFixed(d)).replace('.', ',').replace('-', '−') : '—');
+    const r = ms.rows.find((x) => x.key === key) || ms.rows[0];
+    const per = [];
+    ms.secs.forEach((q, j) => {
+      const other = vs === 'ideal' ? q.best : ms.ref;
+      if (!other || other === r) return;
+      const a = r.sec[j], b = other.sec[j], dt = a.t - b.t;
+      if (!Number.isFinite(dt) || Math.abs(dt) < 0.05) return;
+      const why = [];
+      const dv = [['vIn', 'entra'], ['vMin', q.kind ? 'a centro curva va' : 'nel punto più lento va'], ['vOut', 'esce']].map(([k, w]) => [w, a[k] - b[k]]).filter(([, v]) => Number.isFinite(v) && Math.abs(v) >= 2);
+      if (dv.length) why.push(dv.map(([w, v]) => `${w} ${fx(Math.abs(v), 0)} km/h ${v > 0 ? 'più forte' : 'più piano'}`).join(', '));
+      let de = 0, ne = 0;
+      for (let k = q.ka; k <= q.kb; k++) { const u = r.prof.e[k], w = other.prof.e[k]; if (Number.isFinite(u) && Number.isFinite(w)) { de += Math.abs(u - w); ne++; } }
+      if (ne && de / ne > GPS_TOL) why.push(`traiettoria diversa (${fx(de / ne, 1)} m in media)`);
+      const db = a.bil - b.bil;
+      if (Number.isFinite(db) && Math.abs(db) >= 3) why.push(`bilanciamento ${fx(db, 1, true)} (${db > 0 ? 'più carica dietro' : 'più carica davanti'})`);
+      if (Math.abs(a.fMed - b.fMed) >= 5) why.push(`forcella ${a.fMed > b.fMed ? 'più affondata' : 'più alta'} ${fx(Math.abs(a.fMed - b.fMed), 0)}%`);
+      if (Math.abs(a.rMed - b.rMed) >= 5) why.push(`mono ${a.rMed > b.rMed ? 'più affondato' : 'più alto'} ${fx(Math.abs(a.rMed - b.rMed), 0)}%`);
+      const rv = (x, y) => (y > 0.05 ? x / y - 1 : 0);
+      if (Math.abs(rv(a.vFc, b.vFc)) >= 0.25) why.push(`forcella ${a.vFc > b.vFc ? 'più veloce' : 'più lenta'} in compressione (${fx(a.vFc, 2)} contro ${fx(b.vFc, 2)} m/s)`);
+      if (Math.abs(rv(a.vRc, b.vRc)) >= 0.25) why.push(`mono ${a.vRc > b.vRc ? 'più veloce' : 'più lento'} in compressione (${fx(a.vRc, 2)} contro ${fx(b.vRc, 2)} m/s)`);
+      if (a.fondoF > b.fondoF) why.push(`fondocorsa forcella (${a.fondoF})`);
+      if (a.fondoR > b.fondoR) why.push(`fondocorsa mono (${a.fondoR})`);
+      const chi = other.group !== r.group && nameOf ? ` (${vs === 'ideal' ? 'miglior settore: ' : ''}${nameOf(other.group)}, giro ${other.lap}, altro setup)` : vs === 'ideal' ? ` (miglior settore: giro ${other.lap})` : '';
+      per.push({ j, n: q.n, label: q.label, name: q.name, dt, why, chi, text: `${q.label} ${q.name}: ${dt > 0 ? 'perde' : 'guadagna'} ${fx(Math.abs(dt), 2)} s${chi}` + (why.length ? ' — ' + why.join('; ') + '.' : ' — stessa velocità e stesse sospensioni entro le soglie: differenza piccola e distribuita.') });
+    });
+    const loss = per.filter((p) => p.dt > 0).sort((a, b) => b.dt - a.dt), gain = per.filter((p) => p.dt < 0).sort((a, b) => a.dt - b.dt);
+    // conclusioni sulla pista: correlazioni forti e sessioni (setup) a confronto
+    const C_ = [];
+    const strong = ms.secs.map((q) => ({ q, l: q.links.filter((x) => Math.abs(x.r) >= 0.6)[0] })).filter((x) => x.l && x.q.spread >= 0.1)
+      .sort((a, b) => b.q.spread - a.q.spread).slice(0, 5);
+    strong.forEach(({ q, l }) => {
+      const word = l.k === 'bil' ? (l.r < 0 ? 'più verso il posteriore' : "più verso l'anteriore") : l.k === 'fMed' || l.k === 'rMed' ? (l.r < 0 ? 'più affondato' : 'più alto') : (l.r < 0 ? 'più alta' : 'più bassa');
+      C_.push(`${q.label} ${q.name} (giri tra loro fino a ${fx(q.spread, 2)} s): più veloce con ${l.name} ${word} (r ${fx(l.r, 2)}).`);
+    });
+    ms.secs.filter((q) => q.byG && q.byG.length > 1 && q.byG[1].t - q.byG[0].t >= 0.08).sort((a, b) => (b.byG[1].t - b.byG[0].t) - (a.byG[1].t - a.byG[0].t)).slice(0, 5).forEach((q) => {
+      const g0 = q.byG[0], g1 = q.byG[1], dif = [];
+      if (Math.abs(g0.bil - g1.bil) >= 3) dif.push(`bilanciamento ${fx(g0.bil - g1.bil, 1, true)}`);
+      if (Math.abs(g0.fMed - g1.fMed) >= 4) dif.push(`forcella ${g0.fMed > g1.fMed ? 'più affondata' : 'più alta'} ${fx(Math.abs(g0.fMed - g1.fMed), 0)}%`);
+      if (Math.abs(g0.rMed - g1.rMed) >= 4) dif.push(`mono ${g0.rMed > g1.rMed ? 'più affondato' : 'più alto'} ${fx(Math.abs(g0.rMed - g1.rMed), 0)}%`);
+      if (Math.abs(g0.vMin - g1.vMin) >= 2) dif.push(`velocità minima ${fx(g0.vMin - g1.vMin, 0, true)} km/h`);
+      C_.push(`${q.label} ${q.name}: ${nameOf ? nameOf(g0.g) : g0.g} è più veloce di ${fx(g1.t - g0.t, 2)} s in media rispetto a ${nameOf ? nameOf(g1.g) : g1.g}` +
+        (dif.length ? ` — con quel setup: ${dif.join(', ')}.` : ' — sospensioni e bilanciamento simili: conta la guida più del setup.'));
+    });
+    if (!C_.length) C_.push(ms.rows.length >= 4 ? 'Nessun settore in cui una grandezza spieghi da sola le differenze tra i giri.' : 'Con meno di 4 giri non calcolo le correlazioni per settore: aggiungi giri o sessioni a confronto.');
+    return { row: r, loss, gain, conclusioni: C_ };
+  }
+
   const api = { parseRows, parseMotoklikDate, parseLapTime, analyze, lapTable, lapNumbers, mapPoints, hotspots,
     sagTrace, lapTrace, rangeTrace, balanceRange, lapFixes, fixIndices, headingOf, alignLap, segmentPasses, passStudy, passStudyText,
+    sectorsOf, sectorStudy, sectorText, lapRange,
     params, DEFAULT_PARAMS, fmtTime, balanceLabel, num, deriv };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.PSTCore = api;
@@ -2929,7 +3139,8 @@ function viewMappa() {
     <div class="card"><h3>Punti critici ricorrenti</h3><div id="hotList"></div>
       <p class="note">Zone di circa 10 m, media sui giri. Tocca una riga per centrarla sulla mappa; <b>Analizza</b> seleziona gli 80 m di pista intorno al punto.</p></div>
   </div>
-  <div id="segPanel">${S.mapSeg ? '' : `<div class="card" style="margin-top:12px"><h3>Analisi di un tratto</h3><p class="muted" style="margin:0">Premi <b>Seleziona un tratto</b> e tocca sulla pista l'inizio e la fine della zona che ti interessa: vedi come lavorano forcella e mono in quel tratto${others.length ? ', a confronto con le altre sessioni scelte' : ''}.</p></div>`}</div>`;
+  <div id="segPanel">${S.mapSeg ? '' : `<div class="card" style="margin-top:12px"><h3>Analisi di un tratto</h3><p class="muted" style="margin:0">Premi <b>Seleziona un tratto</b> e tocca sulla pista l'inizio e la fine della zona che ti interessa: vedi come lavorano forcella e mono in quel tratto${others.length ? ', a confronto con le altre sessioni scelte' : ''}.</p></div>`}</div>
+  <div id="msPanel"></div>`;
 }
 
 /* --- tratto di pista */
@@ -3207,6 +3418,125 @@ function ppRender(D) {
   });
   $$('[data-pref]').forEach((b) => b.onclick = () => { S.ppRef = b.dataset.pref; ppRender(D); });
 }
+/* --- minisettori: dove si guadagna e si perde tempo, giro per giro */
+let MSMAP = null, MS_CACHE = null;
+function msItems() {
+  return [S.cur].concat(cmpOthers()).filter((s) => rawOf(s)).flatMap((s) => {
+    const lt = ltOf(s).filter((x) => x.giro > 0 && Number.isFinite(x.tempo));
+    if (!lt.length) return [];
+    const best = Math.min(...lt.map((x) => x.tempo));
+    return lt.filter((x) => x.tempo <= best * 1.35 && x.tempo >= best * 0.7)
+      .map((x) => ({ key: `${s.id}:${x.giro}`, group: s.id, s: rawOf(s), P: paramsFor(s), lap: x.giro, sess: s }));
+  });
+}
+function msStudy() {
+  const items = msItems();
+  const key = items.map((it) => it.key).join(',') + '|' + JSON.stringify(items.map((it) => it.P));
+  if (!MS_CACHE || MS_CACHE.key !== key) MS_CACHE = { key, ms: items.length >= 2 ? C.sectorStudy(items) : null };
+  return MS_CACHE.ms;
+}
+function msName(ms, r) {
+  const many = ms.groups.length > 1;
+  return `${many && r.sess ? sessShort(r.sess) + ' · ' : ''}giro ${r.lap}`;
+}
+function msGroupName(g) {
+  const s = S.sessions.find((x) => x.id === g);
+  if (!s) return String(g);
+  const su = setupSummary(s.setup);
+  return sessShort(s) + (su && su !== '—' ? ` (${su})` : '');
+}
+const fz = (v, d, sg) => f(Number.isFinite(v) && Math.abs(v) < 0.005 ? 0 : v, d, sg);
+function msColor(dt, max) {
+  if (!Number.isFinite(dt) || Math.abs(dt) < 0.03) return '#9aa7b4';
+  const u = Math.min(1, Math.abs(dt) / (max || 0.3));
+  return dt > 0 ? `rgb(255,${Math.round(190 - 150 * u)},${Math.round(80 - 50 * u)})` : `rgb(${Math.round(150 - 110 * u)},${Math.round(220 - 20 * u)},${Math.round(120 - 40 * u)})`;
+}
+function msRender() {
+  const host = $('#msPanel');
+  if (!host) return;
+  if (!S.msOpen) {
+    host.innerHTML = `<div class="card" style="margin-top:12px"><h3>Minisettori: dove guadagni e perdi tempo</h3>
+      <p class="muted" style="margin:0 0 8px">La pista divisa in curve e rettilinei: per ogni giro${cmpOthers().length ? ' (anche delle sessioni a confronto)' : ''} il tempo in ogni settore contro il giro migliore o contro il giro ideale (somma dei migliori settori), con velocità, sospensioni e bilanciamento che spiegano la differenza.</p>
+      <button class="primary" id="msOpen">Calcola i minisettori</button></div>`;
+    $('#msOpen').onclick = () => { S.msOpen = true; spin(true, 'Calcolo i minisettori…'); setTimeout(() => { try { msRender(); } finally { spin(false); } }, 30); };
+    return;
+  }
+  const ms = msStudy();
+  if (!ms) {
+    host.innerHTML = `<div class="card" style="margin-top:12px"><h3>Minisettori</h3><p class="muted" style="margin:0">Servono almeno due giri cronometrati con il GPS (della sessione o delle sessioni a confronto) sulla stessa pista.</p></div>`;
+    return;
+  }
+  const vs = S.msVs === 'ideal' ? 'ideal' : 'ref';
+  const keys = ms.rows.map((r) => r.key);
+  if (!keys.includes(S.msKey)) S.msKey = ms.rows[Math.floor(ms.rows.length / 2)].key;     // un giro «tipico»
+  const r = ms.rows.find((x) => x.key === S.msKey), R = ms.ref;
+  const tx = C.sectorText(ms, r.key, vs, msGroupName);
+  const other = (j) => (vs === 'ideal' ? ms.secs[j].best : R);
+  const dts = ms.secs.map((q, j) => r.sec[j].t - other(j).sec[j].t);
+  const mx = Math.max(0.1, ...dts.filter(Number.isFinite).map(Math.abs));
+  const opt = ms.rows.map((x) => `<option value="${x.key}" ${x.key === r.key ? 'selected' : ''}>${esc(msName(ms, x))} · ${C.fmtTime(x.dur)}${x.isRef ? ' (migliore)' : ''}</option>`).join('');
+  const li = (p) => `<div class="list-item" style="align-items:flex-start"><span class="pill" style="background:${msColor(p.dt, mx)};color:#0d1116;min-width:34px;text-align:center">${p.label}</span>
+    <div class="grow"><div class="t">${esc(p.name)} · <span class="${p.dt > 0 ? 'bad' : 'ok'}">${f(p.dt, 2, true)} s</span>${esc(p.chi)}</div><div class="s" style="white-space:normal;overflow:visible;text-overflow:clip">${p.why.length ? esc(p.why.join('; ')) : 'Velocità e sospensioni uguali entro le soglie: differenza piccola e distribuita.'}</div></div></div>`;
+  const diag = (tx.loss.length ? `<div class="muted" style="font-size:13px;margin:2px 0 4px">Dove perde</div>${tx.loss.slice(0, 8).map(li).join('')}` : '') +
+    (tx.gain.length ? `<div class="muted" style="font-size:13px;margin:10px 0 4px">Dove guadagna</div>${tx.gain.slice(0, 6).map(li).join('')}` : '') ||
+    `<p class="muted">${r.isRef && vs === 'ref' ? 'È il giro migliore: scegli un altro giro, oppure confrontalo con il giro ideale.' : 'Nessun settore con più di 0,05 s di differenza.'}</p>`;
+  const head = ms.secs.map((q) => `<th title="${esc(q.name)} · ${f(q.a, 0)}–${f(q.b, 0)} m">${q.label}<br><small>${q.kind === 0 ? 'rett.' : q.kind === 1 ? 'sx' : q.kind === -1 ? 'dx' : 'mista'}</small></th>`).join('');
+  const rowsHtml = ms.rows.map((x) => `<tr class="${x.key === r.key ? 'refrow' : ''}" data-mskey="${x.key}" style="cursor:pointer">
+      <td>${x.sess ? `<span class="dot" style="background:${colorOf(x.sess.id)}"></span>` : ''}${esc(msName(ms, x))}${x.isRef ? ' <span class="pill" style="font-size:11px">migliore</span>' : ''}</td>
+      <td>${C.fmtTime(x.dur)}</td><td class="${x.isRef ? '' : 'bad'}">${x.isRef ? '—' : fz(x.dur - R.dur, 2, true)}</td><td>${fz(x.toIdeal, 2, true)}</td>
+      ${x.sec.map((c) => `<td style="text-align:center;${c.isBest ? 'background:#7b2cbf;color:#fff;font-weight:700' : `color:${msColor(c.dBest, 0.4)}`}" title="${f(c.t, 2)} s">${c.isBest ? f(c.t, 2) : Math.abs(c.dBest) < 0.005 ? '<span class="muted">=</span>' : fz(c.dBest, 2, true)}</td>`).join('')}</tr>`).join('');
+  host.innerHTML = `<div class="card" style="margin-top:12px"><h3>Minisettori: dove guadagni e perdi tempo</h3>
+    <div class="seg" style="margin-bottom:8px">
+      <select id="msKey" aria-label="Giro da analizzare">${opt}</select>
+      <select id="msVs"><option value="ref" ${vs === 'ref' ? 'selected' : ''}>contro il giro migliore</option><option value="ideal" ${vs === 'ideal' ? 'selected' : ''}>contro il giro ideale (migliori settori)</option></select>
+      <button id="msClose">Chiudi</button>
+    </div>
+    <div class="note" style="margin-top:0">Giro migliore <b>${esc(msName(ms, R))} ${C.fmtTime(R.dur)}</b> · giro ideale <b>${C.fmtTime(ms.ideal)}</b> (${fz(ms.ideal - R.dur, 2, true)} s: tanto si guadagnerebbe mettendo insieme i migliori settori)${r.isRef ? '' : ` · giro scelto <b>${C.fmtTime(r.dur)}</b>: ${fz(r.dur - R.dur, 2, true)} s dal migliore, ${fz(r.toIdeal, 2, true)} s dall'ideale`}.</div>
+    <div class="grid2" style="grid-template-columns:minmax(0,1.3fr) minmax(260px,1fr);margin-top:10px">
+      <div><div id="msMap" style="height:340px;border-radius:10px"></div><div class="legend"><span>${esc(msName(ms, r))} ${vs === 'ideal' ? 'contro i migliori settori' : 'contro il giro migliore'}:</span><span><span class="swatch" style="background:${msColor(-mx, mx)}"></span>guadagna</span><span><span class="swatch" style="background:${msColor(mx, mx)}"></span>perde</span><span><span class="swatch" style="background:#9aa7b4"></span>uguale (±0,03 s)</span></div></div>
+      <div>${diag}</div>
+    </div>
+    <div class="muted" style="font-size:13px;margin:12px 0 4px">Tempo guadagnato (sotto lo zero) o perso (sopra) lungo il giro</div><canvas class="chart" id="cMSdt"></canvas>
+    <div class="scroll" style="margin-top:12px"><table class="tbl" style="min-width:${360 + 56 * ms.secs.length}px">
+      <thead><tr><th>Giro</th><th>Tempo</th><th>Δ migliore</th><th>Δ ideale</th>${head}</tr></thead><tbody>${rowsHtml}</tbody></table></div>
+    <p class="note">Nelle colonne dei settori: in viola il miglior settore (tempo in secondi), negli altri i decimi persi su quel miglior settore. Tocca una riga per analizzare quel giro. I settori seguono la forma della pista (curve a destra, a sinistra, rettilinei; i tratti lunghi divisi in pezzi di circa 120 m), sulla traiettoria del giro migliore. Si usano i giri cronometrati entro il 35% dal migliore di ogni sessione.</p>
+    <div class="note"><b>Cosa dicono i dati</b><ul style="margin:6px 0 0 18px;padding:0">${tx.conclusioni.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div></div>`;
+  // grafico: differenza cumulata
+  let y;
+  if (vs === 'ref') { y = Array.from(r.dtProf); for (let k = y.length - 1; k >= 0 && ms.grid[k] > ms.L - 3 * ms.step; k--) y[k] = r.dur - R.dur; }
+  else {
+    y = new Array(ms.grid.length).fill(NaN); let cum = 0;
+    ms.secs.forEach((q, j) => {
+      const b = q.best, ta = r.prof.t[q.ka], tb = b.prof.t[q.ka];
+      for (let k = q.ka; k <= q.kb; k++) y[k] = cum + (r.prof.t[k] - ta) - (b.prof.t[k] - tb);
+      cum += Number.isFinite(r.sec[j].dBest) ? r.sec[j].dBest : 0;
+    });
+  }
+  chart($('#cMSdt'), { series: [{ name: msName(ms, r), x: ms.grid, y, color: '#ffb347', width: 2 }], xmin: 0, xmax: ms.L, xlabel: 'metri lungo il giro migliore', xunit: ' m',
+    yunit: ' s', yfmt: (v) => f(v, 2), tipfmt: (v) => f(v, 2, true), hlines: [{ y: 0, color: '#5b6875' }],
+    vlines: ms.secs.map((q) => ({ x: q.a, color: '#46525e', label: q.label })) });
+  // mappa: traiettoria del migliore, un colore per settore
+  if (MSMAP) { MSMAP.remove(); MSMAP = null; }
+  if (typeof L_ !== 'undefined') {
+    MSMAP = L_.map('msMap', { zoomControl: true, attributionControl: false, preferCanvas: true });
+    if (navigator.onLine) L_.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 21, maxNativeZoom: 19 }).addTo(MSMAP);
+    const pts = ms.refPts, all = pts.map((p) => [p.lat, p.lon]);
+    L_.polyline(all, { color: '#000', weight: 9, opacity: 0.35, interactive: false }).addTo(MSMAP);
+    ms.secs.forEach((q, j) => {
+      const seg = pts.filter((p) => p.s >= q.a - 2 && p.s <= q.b + 2).map((p) => [p.lat, p.lon]);
+      if (seg.length < 2) return;
+      L_.polyline(seg, { color: msColor(dts[j], mx), weight: 6, opacity: 1 }).bindTooltip(`${q.label} ${q.name}: ${f(dts[j], 2, true)} s`).addTo(MSMAP);
+      const mid = seg[Math.floor(seg.length / 2)];
+      L_.marker(mid, { interactive: false, icon: L_.divIcon({ className: '', html: `<div style="background:#0d1116;color:#fff;border:1px solid #fff;border-radius:6px;padding:0 4px;font-size:11px;font-weight:700;white-space:nowrap">${q.label}</div>`, iconSize: [30, 16], iconAnchor: [15, 8] }) }).addTo(MSMAP);
+    });
+    if (all.length) MSMAP.fitBounds(L_.latLngBounds(all), { padding: [16, 16] });
+    setTimeout(() => MSMAP && MSMAP.invalidateSize(), 100);
+  }
+  $('#msKey').onchange = (e) => { S.msKey = e.target.value; msRender(); };
+  $('#msVs').onchange = (e) => { S.msVs = e.target.value; msRender(); };
+  $('#msClose').onclick = () => { S.msOpen = false; msRender(); };
+  $$('[data-mskey]').forEach((tr) => tr.onclick = () => { S.msKey = tr.dataset.mskey; msRender(); });
+}
 function afterMappa() {
   $('#mapLayer').onchange = (e) => { S.mapLayer = e.target.value; render(); };
   $('#mapLap').onchange = (e) => { S.mapLap = e.target.value === 'media' ? 'media' : +e.target.value; render(); };
@@ -3290,6 +3620,7 @@ function afterMappa() {
   $$('#hotList .hs').forEach((el) => el.onclick = (e) => { if (e.target.closest('[data-an]')) return; const c = picked[+el.dataset.i]; MAP.setView([c.lat, c.lon], 19); });
   $$('#hotList [data-an]').forEach((b) => b.onclick = (e) => { e.stopPropagation(); segAround(picked[+b.dataset.an]); });
   if (D) { $('#segPanel').innerHTML = segPanel(D) + '<div id="ppStudy"></div>'; segCharts(D); ppRender(D); }
+  msRender();
   setTimeout(() => MAP && MAP.invalidateSize(), 100);
 }
 
