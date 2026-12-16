@@ -761,6 +761,13 @@ canvas.chart.tall{height:320px}
 .swatch{display:inline-block;width:14px;height:4px;border-radius:2px;margin-right:6px;vertical-align:middle}
 .dot{display:inline-block;width:12px;height:12px;border-radius:50%;flex:none;vertical-align:middle}
 .tbl tr.refrow td{background:#ffffff10;font-weight:600}
+.ms-tbl th:first-child,.ms-tbl td:first-child{position:sticky;left:0;z-index:1;background:var(--panel);box-shadow:2px 0 0 var(--line)}
+.ms-tbl tr.refrow td:first-child{background:#262d36}
+.msbars{display:flex;align-items:flex-end;gap:6px;height:170px;padding:4px 2px 0;border-bottom:1px solid var(--line);min-width:max-content;width:100%}
+.msbars .sec{display:flex;flex-direction:column;align-items:center;min-width:34px;flex:1}
+.msbars .bb{display:flex;align-items:flex-end;gap:2px;height:140px}
+.msbars .b{width:12px;border-radius:3px 3px 0 0;min-height:1px}
+.msbars .lab{font-size:11px;color:var(--muted);margin-top:3px}
 .tbl .dot{margin-right:6px}
 button.mini{padding:2px 8px;font-size:12px;min-height:0}
 .pp-chk{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
@@ -3451,6 +3458,34 @@ function msColor(dt, max) {
   const u = Math.min(1, Math.abs(dt) / (max || 0.3));
   return dt > 0 ? `rgb(255,${Math.round(190 - 150 * u)},${Math.round(80 - 50 * u)})` : `rgb(${Math.round(150 - 110 * u)},${Math.round(220 - 20 * u)},${Math.round(120 - 40 * u)})`;
 }
+function msCum(ms, r, vs) {
+  const R = ms.ref;
+  if (vs === 'ref') { const y = Array.from(r.dtProf); for (let k = y.length - 1; k >= 0 && ms.grid[k] > ms.L - 3 * ms.step; k--) y[k] = r.dur - R.dur; return y; }
+  const y = new Array(ms.grid.length).fill(NaN); let cum = 0;
+  ms.secs.forEach((q, j) => {
+    const b = q.best, ta = r.prof.t[q.ka], tb = b.prof.t[q.ka];
+    for (let k = q.ka; k <= q.kb; k++) y[k] = cum + (r.prof.t[k] - ta) - (b.prof.t[k] - tb);
+    cum += Number.isFinite(r.sec[j].dBest) ? r.sec[j].dBest : 0;
+  });
+  return y;
+}
+/* sessioni a confronto: per ogni settore quanto ogni sessione è più lenta della più veloce (media dei giri) */
+function msSessBars(ms) {
+  if (ms.groups.length < 2) return '';
+  const tot = {}, cols = [];
+  let top = 0.05;
+  ms.secs.forEach((q) => {
+    const byg = {}; (q.byG || []).forEach((b) => { byg[b.g] = b.t; });
+    const mn = Math.min(...Object.values(byg));
+    const d = ms.groups.map((g) => (g in byg ? byg[g] - mn : NaN));
+    d.forEach((v, k) => { if (Number.isFinite(v)) { tot[ms.groups[k]] = (tot[ms.groups[k]] || 0) + v; top = Math.max(top, v); } });
+    cols.push({ q, d });
+  });
+  const nameG = (g) => { const s = S.sessions.find((x) => x.id === g); return s ? sessShort(s) : String(g); };
+  return `<div class="muted" style="font-size:13px;margin:14px 0 4px">Sessioni a confronto, settore per settore (media dei giri): barra = secondi in più della sessione più veloce in quel settore</div>
+    <div class="legend" style="margin:0 0 6px;color:var(--fg)">${ms.groups.map((g) => `<span><span class="swatch" style="background:${colorOf(g)}"></span>${esc(nameG(g))} · in tutto ${f(tot[g] || 0, 2, true)} s</span>`).join('')}</div>
+    <div class="scroll"><div class="msbars">${cols.map(({ q, d }) => `<div class="sec" title="${esc(q.label + ' ' + q.name)}"><div class="bb">${d.map((v, k) => `<div class="b" style="height:${Number.isFinite(v) ? Math.max(1, v / top * 140) : 0}px;background:${colorOf(ms.groups[k])}" title="${esc(nameG(ms.groups[k]))}: ${Number.isFinite(v) ? f(v, 2, true) + ' s' : '—'}"></div>`).join('')}</div><div class="lab">${q.label}</div></div>`).join('')}</div></div>`;
+}
 function msRender() {
   const host = $('#msPanel');
   if (!host) return;
@@ -3496,23 +3531,23 @@ function msRender() {
       <div><div id="msMap" style="height:340px;border-radius:10px"></div><div class="legend"><span>${esc(msName(ms, r))} ${vs === 'ideal' ? 'contro i migliori settori' : 'contro il giro migliore'}:</span><span><span class="swatch" style="background:${msColor(-mx, mx)}"></span>guadagna</span><span><span class="swatch" style="background:${msColor(mx, mx)}"></span>perde</span><span><span class="swatch" style="background:#9aa7b4"></span>uguale (±0,03 s)</span></div></div>
       <div>${diag}</div>
     </div>
-    <div class="muted" style="font-size:13px;margin:12px 0 4px">Tempo guadagnato (sotto lo zero) o perso (sopra) lungo il giro</div><canvas class="chart" id="cMSdt"></canvas>
-    <div class="scroll" style="margin-top:12px"><table class="tbl" style="min-width:${360 + 56 * ms.secs.length}px">
+    <div class="muted" style="font-size:13px;margin:12px 0 4px">Tempo guadagnato (sotto lo zero) o perso (sopra) lungo il giro, contro ${vs === 'ideal' ? 'il giro ideale' : 'il giro migliore'}${ms.groups.length > 1 ? ': in bianco il giro scelto, a colori il giro migliore di ogni sessione' : ''}</div><canvas class="chart" id="cMSdt"></canvas>
+    ${msSessBars(ms)}
+    <div class="scroll" style="margin-top:12px"><table class="tbl ms-tbl" style="min-width:${360 + 56 * ms.secs.length}px">
       <thead><tr><th>Giro</th><th>Tempo</th><th>Δ migliore</th><th>Δ ideale</th>${head}</tr></thead><tbody>${rowsHtml}</tbody></table></div>
     <p class="note">Nelle colonne dei settori: in viola il miglior settore (tempo in secondi), negli altri i decimi persi su quel miglior settore. Tocca una riga per analizzare quel giro. I settori seguono la forma della pista (curve a destra, a sinistra, rettilinei; i tratti lunghi divisi in pezzi di circa 120 m), sulla traiettoria del giro migliore. Si usano i giri cronometrati entro il 35% dal migliore di ogni sessione.</p>
     <div class="note"><b>Cosa dicono i dati</b><ul style="margin:6px 0 0 18px;padding:0">${tx.conclusioni.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div></div>`;
-  // grafico: differenza cumulata
-  let y;
-  if (vs === 'ref') { y = Array.from(r.dtProf); for (let k = y.length - 1; k >= 0 && ms.grid[k] > ms.L - 3 * ms.step; k--) y[k] = r.dur - R.dur; }
-  else {
-    y = new Array(ms.grid.length).fill(NaN); let cum = 0;
-    ms.secs.forEach((q, j) => {
-      const b = q.best, ta = r.prof.t[q.ka], tb = b.prof.t[q.ka];
-      for (let k = q.ka; k <= q.kb; k++) y[k] = cum + (r.prof.t[k] - ta) - (b.prof.t[k] - tb);
-      cum += Number.isFinite(r.sec[j].dBest) ? r.sec[j].dBest : 0;
-    });
-  }
-  chart($('#cMSdt'), { series: [{ name: msName(ms, r), x: ms.grid, y, color: '#ffb347', width: 2 }], xmin: 0, xmax: ms.L, xlabel: 'metri lungo il giro migliore', xunit: ' m',
+  // grafico: differenza cumulata (giro scelto; con più sessioni anche il giro migliore di ognuna)
+  const series = [];
+  if (ms.groups.length > 1) ms.groups.forEach((g) => {
+    const rr = ms.rows.filter((x) => x.group === g);
+    if (!rr.length) return;
+    const b = rr.reduce((a, x) => (x.dur < a.dur ? x : a));
+    if (b === r) return;
+    series.push({ name: `migliore di ${b.sess ? sessShort(b.sess) : g} (giro ${b.lap})`, x: ms.grid, y: msCum(ms, b, vs), color: colorOf(g), width: 2 });
+  });
+  series.push({ name: (ms.groups.length > 1 ? 'giro scelto: ' : '') + msName(ms, r), x: ms.grid, y: msCum(ms, r, vs), color: ms.groups.length > 1 ? '#ffffff' : '#ffb347', width: 2.6 });
+  chart($('#cMSdt'), { series, xmin: 0, xmax: ms.L, xlabel: 'metri lungo il giro migliore', xunit: ' m',
     yunit: ' s', yfmt: (v) => f(v, 2), tipfmt: (v) => f(v, 2, true), hlines: [{ y: 0, color: '#5b6875' }],
     vlines: ms.secs.map((q) => ({ x: q.a, color: '#46525e', label: q.label })) });
   // mappa: traiettoria del migliore, un colore per settore
