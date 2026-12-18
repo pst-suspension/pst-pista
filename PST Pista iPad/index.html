@@ -809,7 +809,7 @@ td.bad{color:var(--bad, #ff6b6b)}
 </head>
 <body>
 <header>
-  <div class="brand">PST <small>Pista</small> <small id="appVer" style="font-size:11px;opacity:.6">v0.4.5</small></div>
+  <div class="brand">PST <small>Pista</small> <small id="appVer" style="font-size:11px;opacity:.6">v0.4.6</small></div>
   <div class="sess" id="sessLabel">Nessuna sessione aperta</div>
   <button class="primary" id="btnImport">Importa</button>
   <button id="btnSessions">Sessioni</button>
@@ -3922,7 +3922,7 @@ window.addEventListener('resize', () => { clearTimeout(window._rz); window._rz =
   } catch (e) { alert('Errore di avvio: ' + e.message); }
   render();
   PC.init();
-  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((r) => r.update()).catch(() => {});
 })();
 </script>
 </body>
